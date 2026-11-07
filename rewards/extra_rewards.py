@@ -16,6 +16,10 @@ def ruff_linter_reward(responses, processing_class, scores, labels, **kwargs):
     return token_scores
 
 
+# Functional rewards need to evaluate the full generated program, including lines Ruff flags.
+ruff_linter_reward.use_for_token_selection = False
+
+
 def robo_instruct_sim_reward(postprocessed_responses, processing_class: PreTrainedTokenizerBase, scoress, labels, **kwargs):
     rewardss = []
     for postprocessed_response, scores, label in zip(postprocessed_responses, scoress, labels):

@@ -14,6 +14,30 @@ from rl_datasets.dataset_helper import BaseDatasetHelper
 from rewards.reward_stages import base_token_scores, group_rewards
 from rewards.sql_rewards import SQLRewardBatch
 
+
+def to_sequence_level(score: torch.Tensor, sequence_length: torch.Tensor) -> torch.Tensor:
+    """
+    Collapses a token-level reward [batch, response_length] to a sequence-level one.
+
+    The reward of each response is moved to its last real token (sequence_length) and is
+    the SUM of the token-level rewards over positions 0..sequence_length; every other
+    position is 0. Positions after sequence_length (padding) are excluded from the sum.
+    With gamma = 1 the total non-KL reward of a response is therefore the same as at token
+    level; only where it is placed differs.
+    """
+    positions = torch.arange(score.size(1), device=score.device)
+    end = sequence_length.to(score.device)
+    live = positions.unsqueeze(0) <= end.unsqueeze(1)
+    total = torch.where(live, score.float(), 0.0).sum(dim=1)
+
+    sequence_score = torch.zeros_like(score)
+    rows = torch.arange(score.size(0), device=score.device)
+    # An empty response has sequence_length == -1; its total is 0 and position 0 is
+    # masked as padding later on.
+    sequence_score[rows, end.clamp(min=0)] = total.to(score.dtype)
+    return sequence_score
+
+
 class PPOWrapper(PPOTrainer):
     def __init__(self, script_args : ScriptArguments, model_args : ModelConfig, ppo_args : PPOConfig, dataset_helper : BaseDatasetHelper,
                  framework_params, reward_functions, cache_dir : str, adapter_path : str = None):
@@ -32,6 +56,7 @@ class PPOWrapper(PPOTrainer):
         self.base_rewards, self.weighted_rewards = group_rewards(
             reward_functions, framework_params["rewards_coef"] if self.use_extra_rewards else []
         )
+        self.reward_granularity = framework_params.get("reward_granularity", "token")
         self.sql_task = framework_params.get("task") == "sql"
         self.reward_kwargs = getattr(dataset_helper, "reward_kwargs", {})
 
@@ -121,6 +146,7 @@ class PPOWrapper(PPOTrainer):
         pg_clipfrac_stats = torch.zeros(stats_shape, device=device)
         pg_loss_stats = torch.zeros(stats_shape, device=device)
         vf_loss_stats = torch.zeros(stats_shape, device=device)
+        loss_stats = torch.zeros(stats_shape, device=device)
         vf_clipfrac_stats = torch.zeros(stats_shape, device=device)
         entropy_stats = torch.zeros(stats_shape, device=device)
         ratio_stats = torch.zeros(stats_shape, device=device)
@@ -243,16 +269,22 @@ class PPOWrapper(PPOTrainer):
                             steps=[function.__name__ for function, coefficient in self.weighted_rewards if coefficient],
                         )
 
-                    score = base_token_scores(postprocessed_response, processing_class, syncode_score,
-                                              self.syncode_coef, self.base_rewards, label, **kwargs)
+                    score, mask_score = base_token_scores(
+                        postprocessed_response, processing_class, syncode_score,
+                        self.syncode_coef, self.base_rewards, label, return_mask=True, **kwargs
+                    )
                     if self.use_extra_rewards:
                         rewards = torch.zeros_like(score, dtype=torch.bfloat16).to(postprocessed_response.device)
                         for reward_function, reward_coef in self.weighted_rewards:
                             if reward_coef == 0:
                                 continue
-                            rewards += reward_coef * reward_function(postprocessed_response, processing_class, score, label, **kwargs)
+                            rewards += reward_coef * reward_function(postprocessed_response, processing_class, mask_score, label, **kwargs)
 
                         score = rewards.to(score.device) + score
+
+                    if self.reward_granularity == "sequence":
+                        # The KL penalty is added per token later and is not affected.
+                        score = to_sequence_level(score, sequence_length)
 
                     responses.append(response)
                     postprocessed_responses.append(postprocessed_response)
@@ -385,6 +417,7 @@ class PPOWrapper(PPOTrainer):
                                 )
                                 pg_loss_stats[ppo_epoch_idx, minibatch_idx, gradient_accumulation_idx] = pg_loss
                                 vf_loss_stats[ppo_epoch_idx, minibatch_idx, gradient_accumulation_idx] = vf_loss
+                                loss_stats[ppo_epoch_idx, minibatch_idx, gradient_accumulation_idx] = loss
                                 vf_clipfrac_stats[ppo_epoch_idx, minibatch_idx, gradient_accumulation_idx] = (
                                     vf_clipfrac
                                 )
@@ -424,6 +457,8 @@ class PPOWrapper(PPOTrainer):
                 metrics["policy/clipfrac_avg"] = self.accelerator.gather_for_metrics(pg_clipfrac_stats).mean().item()
                 metrics["loss/policy_avg"] = self.accelerator.gather_for_metrics(pg_loss_stats).mean().item()
                 metrics["loss/value_avg"] = self.accelerator.gather_for_metrics(vf_loss_stats).mean().item()
+                # The loss that is backpropagated: policy loss + vf_coef * value loss.
+                metrics["loss/total_avg"] = self.accelerator.gather_for_metrics(loss_stats).mean().item()
                 metrics["val/clipfrac_avg"] = self.accelerator.gather_for_metrics(vf_clipfrac_stats).mean().item()
                 metrics["policy/entropy_avg"] = self.accelerator.gather_for_metrics(entropy_stats).mean().item()
                 metrics["val/ratio"] = self.accelerator.gather_for_metrics(ratio_stats).mean().item()
@@ -431,6 +466,7 @@ class PPOWrapper(PPOTrainer):
                 metrics["val/num_eos_tokens"] = (responses == processing_class.eos_token_id).sum().item()
                 metrics["lr"] = self.lr_scheduler.get_last_lr()[0]
                 metrics["episode"] = self.state.episode
+                metrics["config/sequence_level_reward"] = float(self.reward_granularity == "sequence")
                 self.state.epoch = self.state.episode / self.train_dataset_len  # used by self.log
                 self.state.global_step += 1
                 self.log(metrics)
@@ -555,8 +591,10 @@ class PPOWrapper(PPOTrainer):
                     else:
                         kwargs = {"is_eval": False}
 
-                    scores = base_token_scores(postprocessed_response, processing_class, syncode_scores,
-                                               self.syncode_coef, self.base_rewards, labels, **kwargs)
+                    scores, mask_scores = base_token_scores(
+                        postprocessed_response, processing_class, syncode_scores,
+                        self.syncode_coef, self.base_rewards, labels, return_mask=True, **kwargs
+                    )
 
                     table["scores"].extend(self.accelerator.gather_for_metrics(scores).float().cpu().numpy())
 
@@ -565,7 +603,7 @@ class PPOWrapper(PPOTrainer):
                     if self.use_extra_rewards:
                         rewards = torch.zeros_like(scores, dtype=torch.bfloat16).to(postprocessed_response.device)
                         for reward_function, reward_coef in self.weighted_rewards:
-                            r = reward_coef * reward_function(postprocessed_response, processing_class, scores, labels, **kwargs)
+                            r = reward_coef * reward_function(postprocessed_response, processing_class, mask_scores, labels, **kwargs)
                             seprate_rewards.append(r)
                             rewards += r
 
@@ -579,7 +617,7 @@ class PPOWrapper(PPOTrainer):
                         end_score = rewards.to(postprocessed_response.device) + scores
                         table["end_score"].extend(self.accelerator.gather_for_metrics(end_score).float().cpu().numpy())
 
-                    attention_mask = end_score > 0.0
+                    attention_mask = mask_scores > 0.0
                     attention_mask = attention_mask.to(postprocessed_response.device)
                     selected_output = torch.masked_fill(postprocessed_response, ~attention_mask,
                                                       processing_class.pad_token_id)
@@ -611,13 +649,17 @@ class PPOWrapper(PPOTrainer):
     def generate_eval(self, prompts, batch_size, max_length):
         args = self.args
         processing_class = self.processing_class
+        # Greedy decoding for evaluation (deterministic: always picks the most likely token).
         generation_config = GenerationConfig(
             max_new_tokens=self.args.response_length,
-            temperature=1e-3,
-            top_k=0.0,
-            top_p=1.0,
-            do_sample=True
+            do_sample=False
         )
+        # Decoder-only models continue from the last position, so prompts must be padded on the
+        # LEFT. With right padding the model generates after hundreds of [PAD]s and often drops
+        # the ```python fence, which makes extract_python_code return "" and the sample fail.
+        # The tokenizer is left-padding already (see BaseDatasetHelper); fail loudly if not.
+        if processing_class.padding_side != "left":
+            raise ValueError(f"Prompts must be left-padded, tokenizer has padding_side='{processing_class.padding_side}'")
         queries = processing_class(prompts, padding="max_length", truncation=True, return_tensors="pt", max_length=max_length)["input_ids"].to(self.accelerator.device)
         decoded_responses = []
         table = defaultdict(list)
@@ -744,14 +786,16 @@ class PPOWrapper(PPOTrainer):
                         unweighted = [(function, 1.0) for function, _ in self.base_rewards]
                         row = slice(idx, idx + 1)
                         kwargs = {"unit_tests": batch["unit_tests"][row]} if "unit_tests" in batch else {}
-                        rewards = base_token_scores(postprocessed_response[row], processing_class,
-                                                   syncode_scores[row], 1.0, unweighted, labels[row], **kwargs)
+                        _, mask_scores = base_token_scores(
+                            postprocessed_response[row], processing_class, syncode_scores[row],
+                            1.0, unweighted, labels[row], return_mask=True, **kwargs
+                        )
 
-                        attention_mask = rewards > 0.0
+                        attention_mask = mask_scores > 0.0
                         attention_mask = attention_mask.to(postprocessed_response.device)
-                        select_output = torch.masked_fill(postprocessed_response, ~attention_mask,
+                        select_output = torch.masked_fill(postprocessed_response[row], ~attention_mask,
                                                           processing_class.pad_token_id)
-                        code_string = processing_class.decode(select_output[idx], skip_special_tokens=True)
+                        code_string = processing_class.decode(select_output[0], skip_special_tokens=True)
                         print("code_string:")
                         print(code_string)
                         print(
@@ -763,7 +807,7 @@ class PPOWrapper(PPOTrainer):
                         if self.weighted_rewards:
                             reward_function, _ = self.weighted_rewards[0]
                             test = reward_function(postprocessed_response[idx:idx + 1], processing_class,
-                                                   rewards, labels[idx:idx + 1], **kwargs)
+                                                   mask_scores, labels[idx:idx + 1], **kwargs)
                             print(test)
                         print(
                             "--------------------------------------------------------------------------------------------------------------------------")

@@ -288,7 +288,8 @@
         "execution_reward"
       ],
       "syncode_coef": 0.1,
-      "rewards_coef": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+      "rewards_coef": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "reward_granularity": "token"
     },
     "robo": {
       "use_extra_rewards": true,
@@ -297,7 +298,8 @@
         "robo_instruct_sim_reward"
       ],
       "syncode_coef": 0.1,
-      "rewards_coef": [0.1, 0.8]
+      "rewards_coef": [0.1, 0.8],
+      "reward_granularity": "token"
     },
     "code_gen": {
       "use_extra_rewards": true,
@@ -307,7 +309,8 @@
         "calculate_pass_at_k"
       ],
       "syncode_coef": 0.1,
-      "rewards_coef": [0.1, 0.1, 0.7]
+      "rewards_coef": [0.1, 0.1, 0.7],
+      "reward_granularity": "token"
     }
   }
 

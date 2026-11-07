@@ -118,6 +118,24 @@ class RewardStageTests(unittest.TestCase):
         self.assertEqual(base_token_scores(*args, base, labels, is_eval=False), 1.25)
         self.ruff.assert_called_once_with(responses, tokenizer)
 
+    def test_ruff_penalty_does_not_remove_tokens_from_task_rewards(self):
+        responses = Mock(shape=(1, 1))
+        lint = Mock(shape=responses.shape)
+        lint.to.return_value = -1.0
+        self.ruff.return_value = (lint, [])
+        syntax = Mock()
+        syntax.to.return_value = 1.0
+        base = [(self.registry.ruff_linter_reward, 0.1)]
+
+        with patch.dict(base_token_scores.__globals__, {"torch": SimpleNamespace(ones_like=lambda _: 1.0)}):
+            score, mask_score = base_token_scores(
+                responses, Mock(), syntax, 0.1, base, None, return_mask=True
+            )
+
+        self.assertEqual(score, 0.0)
+        self.assertEqual(mask_score, 0.2)
+        self.ruff.assert_called_once()
+
 
 @unittest.skipIf(torch is None, "torch is not installed; run in the training environment")
 class SQLSynCodeTests(unittest.TestCase):

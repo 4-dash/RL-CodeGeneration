@@ -31,9 +31,12 @@ if __name__ == '__main__':
     if args.output_dir is not None:
         training_args.output_dir = args.output_dir
         training_args.logging_dir = os.path.join(args.output_dir, "logs")
+    # Eval results of the sequence-level run get their own directory so they don't
+    # overwrite the token-level results of a checkpoint with the same name.
+    granularity_dir = "sequence_level/" if framework_params["reward_granularity"] == "sequence" else ""
 
     if not args.checkpoint is None:
-        adapter_path = "savings/" + model_args.model_name_or_path + "/" + script_args.dataset_name + "/" + args.checkpoint + "/policy"
+        adapter_path = os.path.join(training_args.output_dir, args.checkpoint, "policy")
     else:
         adapter_path = None
 
@@ -58,7 +61,7 @@ if __name__ == '__main__':
                                 framework_params=framework_params, reward_functions=reward_functions, cache_dir=HF_HOME, adapter_path=adapter_path)
 
         if adapter_path is not None:
-            save_dir = "roboeval/" + model_args.model_name_or_path + "/" + args.checkpoint
+            save_dir = "roboeval/" + model_args.model_name_or_path + "/" + granularity_dir + args.checkpoint
         else:
             save_dir = "roboeval/" + model_args.model_name_or_path + "/original"
 
@@ -73,7 +76,7 @@ if __name__ == '__main__':
                                  framework_params=framework_params, reward_functions=reward_functions,
                                  cache_dir=HF_HOME, adapter_path=adapter_path)
         if adapter_path is not None:
-            save_dir = "evalplus_passk/" + args.checkpoint
+            save_dir = "evalplus_passk/" + granularity_dir + args.checkpoint
         else:
             save_dir = "evalplus_passk/original/"
         evalplusPassK(ppo_wrapper.processing_class, save_dir, ppo_wrapper.generate_eval)

@@ -383,7 +383,7 @@ class SQLScoringTests(unittest.TestCase):
                 for name, coefficient in coefficients.items()
             ]),
             "kwargs": {"sql_reward_batch": batch}, "rewards": 0.0,
-            "postprocessed_response": None, "processing_class": None, "score": None, "label": None,
+            "postprocessed_response": None, "processing_class": None, "mask_score": None, "label": None,
         }
         exec(compile(ast.Module(body=[loop], type_ignores=[]), "ppo_reward_loop", "exec"), namespace)
         return namespace["rewards"]
