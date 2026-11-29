@@ -388,29 +388,20 @@ class SQLTokenRewardTests(unittest.TestCase):
 
 
 class SQLDatasetTests(unittest.TestCase):
-    def prepare_rows(self, rows, **environment):
+    def prepare_rows(self, rows, tokenize=None, **environment):
         tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1, apply_chat_template=Mock())
         tokenizer.apply_chat_template.return_value = [2, 3]
-        dataset = Mock(column_names=["row_json"])
+        tokenizer.apply_chat_template.side_effect = tokenize
         processed = []
-        serialized = {}
 
-        def from_dict(columns):
-            serialized.update(columns)
-            return dataset
+        def from_list(prepared):
+            processed.extend(prepared)
+            return Mock()
 
-        def map_rows(prepare, **kwargs):
-            processed.extend(prepare({"row_json": row}) for row in serialized["row_json"])
-            result = Mock()
-            result.__getitem__ = Mock(side_effect=lambda key: [row[key] for row in processed])
-            return result
-
-        dataset.__len__ = Mock(return_value=len(rows))
-        dataset.map.side_effect = map_rows
         scorer = Mock()
         dependencies = {
             "accelerate": SimpleNamespace(PartialState=lambda: SimpleNamespace(local_main_process_first=nullcontext)),
-            "datasets": SimpleNamespace(Dataset=SimpleNamespace(from_dict=from_dict), DatasetDict=dict),
+            "datasets": SimpleNamespace(Dataset=SimpleNamespace(from_list=from_list), DatasetDict=dict),
             "transformers": SimpleNamespace(
                 AutoTokenizer=SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer),
                 AutoConfig=SimpleNamespace(from_pretrained=lambda *args, **kwargs: SimpleNamespace(max_position_embeddings=10000)),
@@ -425,7 +416,7 @@ class SQLDatasetTests(unittest.TestCase):
                      patch.object(module, "resolve_training_data", return_value=Path("/training.json")) as resolve:
                     helper = module.SQLDatasetHelper("unused-model", "/unused-cache")
         resolve.assert_called_once_with("/unused-cache")
-        return helper, processed, tokenizer, serialized, scorer
+        return helper, processed, tokenizer, scorer
 
     def test_original_policy_reaches_prompt_and_reward_without_added_keys(self):
         rows = [
@@ -433,20 +424,19 @@ class SQLDatasetTests(unittest.TestCase):
              "policy": policy, "metadata": {"permission": "allowed", "gold_sql": "SELECT 1"}}
             for policy in ({"alpha": ["x"]}, {"beta": []})
         ]
-        _, processed, tokenizer, serialized, _ = self.prepare_rows(rows)
+        _, processed, tokenizer, _ = self.prepare_rows(rows)
         self.assertEqual(len(processed), len(rows))
-        self.assertTrue(all(isinstance(row, str) for row in serialized["row_json"]))
         for original, prepared, call in zip(rows, processed, tokenizer.apply_chat_template.call_args_list):
             self.assertEqual(call.args[0], build_messages(original))
             self.assertEqual(json.loads(prepared["reward_metadata"])["policy"], original["policy"])
         self.assertEqual(rows[0]["policy"], {"alpha": ["x"]})
 
     def test_default_training_sample_has_5000_reproducible_random_rows(self):
-        rows = [{"id": i, **SQLScoringTests.row()} for i in range(6000)]
+        rows = [{**SQLScoringTests.row(), "db_id": str(i)} for i in range(6000)]
         selections = []
         for seed in ("42", "42", "43"):
-            _, processed, _, serialized, scorer = self.prepare_rows(rows, RBAC_SAMPLE_SEED=seed)
-            indices = [json.loads(row)["id"] for row in serialized["row_json"]]
+            _, processed, _, scorer = self.prepare_rows(rows, RBAC_SAMPLE_SEED=seed)
+            indices = [int(json.loads(row["reward_metadata"])["db_id"]) for row in processed]
             self.assertEqual(len(processed), 5000)
             self.assertEqual(len(set(indices)), 5000)
             self.assertEqual(scorer.validate_reference.call_count, 5000)
@@ -454,13 +444,46 @@ class SQLDatasetTests(unittest.TestCase):
             selections.append(indices)
         self.assertEqual(selections[0], selections[1])
         self.assertNotEqual(selections[0], selections[2])
-        self.assertEqual([row["id"] for row in rows], list(range(6000)))
+        self.assertEqual([int(row["db_id"]) for row in rows], list(range(6000)))
 
     def test_explicit_smaller_sample_size_is_respected(self):
-        rows = [{"id": i, **SQLScoringTests.row()} for i in range(20)]
-        _, processed, _, serialized, _ = self.prepare_rows(rows, RBAC_SAMPLE_SIZE="7")
+        rows = [{**SQLScoringTests.row(), "db_id": str(i)} for i in range(20)]
+        _, processed, _, _ = self.prepare_rows(rows, RBAC_SAMPLE_SIZE="7")
         self.assertEqual(len(processed), 7)
-        self.assertEqual(len({json.loads(row)["id"] for row in serialized["row_json"]}), 7)
+        self.assertEqual(len({json.loads(row["reward_metadata"])["db_id"] for row in processed}), 7)
+
+    @staticmethod
+    def tokenize_length(messages, **kwargs):
+        return [2] * int(messages[-1]["content"].rsplit("Question: ", 1)[1])
+
+    def test_input_limit_accepts_512_tokens_and_skips_longer_prompts(self):
+        rows = [{**SQLScoringTests.row(), "input": str(length)} for length in (511, 512, 513, 10001)]
+        helper, processed, _, scorer = self.prepare_rows(rows, tokenize=self.tokenize_length)
+        self.assertEqual(helper.model_input_size, 512)
+        self.assertEqual([len(row["input_ids"]) for row in processed], [511, 512])
+        self.assertEqual([len(row["attention_mask"]) for row in processed], [511, 512])
+        self.assertEqual(scorer.validate_reference.call_count, 2)
+
+    def test_long_prompts_are_replaced_until_sample_size_is_filled(self):
+        rows = [{**SQLScoringTests.row(), "db_id": str(i), "input": "513" if i < 5 else "512"}
+                for i in range(10)]
+        selections = []
+        for _ in range(2):
+            _, processed, tokenizer, scorer = self.prepare_rows(
+                rows, tokenize=self.tokenize_length, RBAC_SAMPLE_SIZE="3",
+            )
+            self.assertEqual(len(processed), 3)
+            self.assertGreater(tokenizer.apply_chat_template.call_count, 3)
+            self.assertTrue(all(len(row["input_ids"]) == 512 for row in processed))
+            self.assertEqual(scorer.validate_reference.call_count, 3)
+            selections.append([json.loads(row["reward_metadata"])["db_id"] for row in processed])
+        self.assertEqual(len(set(selections[0])), 3)
+        self.assertEqual(selections[0], selections[1])
+
+    def test_all_oversized_prompts_are_rejected_with_clear_error(self):
+        rows = [{**SQLScoringTests.row(), "input": "513"}]
+        with self.assertRaisesRegex(ValueError, "No RBAC training prompts fit the 512-token input limit"):
+            self.prepare_rows(rows, tokenize=self.tokenize_length)
 
     def test_nonpositive_sample_size_is_rejected(self):
         for size in ("0", "-1"):

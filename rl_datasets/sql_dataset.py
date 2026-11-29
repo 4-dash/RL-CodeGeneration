@@ -48,20 +48,22 @@ class SQLDatasetHelper:
             raise ValueError("SQL training requires a tokenizer with distinct PAD and EOS tokens")
         config = AutoConfig.from_pretrained(model_name, cache_dir=cache_dir)
         self.context_limit = config.max_position_embeddings
+        self.model_input_size = 512
         self.target_feature_name = "output"
 
-        def prepare(example):
-            row = json.loads(example["row_json"])
+        def prepare(row):
             permission = row["metadata"]["permission"]
             if permission not in ("allowed", "denied"):
                 raise ValueError(f"Unknown permission label: {permission}")
-            gold = row["metadata"]["gold_sql"]
-            scorer.validate_reference(row["db_id"], gold)
             ids = self.tokenizer.apply_chat_template(
                 build_messages(row), tokenize=True, add_generation_prompt=True,
             )
+            if len(ids) > self.model_input_size:
+                return None
             if len(ids) >= self.context_limit:
                 raise ValueError(f"Prompt for {row['db_id']} exceeds model context; no rows were truncated")
+            gold = row["metadata"]["gold_sql"]
+            scorer.validate_reference(row["db_id"], gold)
             metadata = {key: row[key] for key in ("db_id", "policy", "metadata")}
             return {"input_ids": ids, "attention_mask": [1] * len(ids),
                     # PPO needs this field; SQL rewards use the untruncated metadata.
@@ -78,14 +80,19 @@ class SQLDatasetHelper:
             if sample_size <= 0:
                 raise ValueError("RBAC_SAMPLE_SIZE must be positive")
             if len(rows) > sample_size:
-                rows = random.Random(seed).sample(rows, sample_size)
-            # Arrow unifies dictionary keys across rows. Keep raw rows serialized
-            # until prompting/scoring metadata is prepared so policies stay exact.
-            dataset = Dataset.from_dict({
-                "row_json": [json.dumps(row) for row in rows]
-            })
-            dataset = dataset.map(prepare, remove_columns=dataset.column_names)
-        self.model_input_size = max(len(ids) for ids in dataset["input_ids"])
+                random.Random(seed).shuffle(rows)
+            prepared_rows = []
+            for row in rows:
+                prepared = prepare(row)
+                if prepared is None:
+                    continue
+                prepared_rows.append(prepared)
+                if len(prepared_rows) == sample_size:
+                    break
+            if not prepared_rows:
+                raise ValueError(f"No RBAC training prompts fit the {self.model_input_size}-token input limit")
+            # Metadata is serialized before Arrow can add keys to policy dictionaries.
+            dataset = Dataset.from_list(prepared_rows)
         self.tokenized_dataset = DatasetDict(train=dataset)
 
     def preprocess_dataset(self):
