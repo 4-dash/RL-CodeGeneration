@@ -25,6 +25,63 @@ def trainer_methods(filename):
     return {node.name: node for node in trainer.body if isinstance(node, ast.FunctionDef)}
 
 
+with patch.dict(sys.modules, {"torch": torch or SimpleNamespace()}):
+    from rewards.reward_stages import base_reward, base_token_scores, group_rewards
+
+
+class RewardStageTests(unittest.TestCase):
+    def setUp(self):
+        self.ruff = Mock()
+        dependencies = {
+            "torch": torch or SimpleNamespace(),
+            "codebleu": SimpleNamespace(calc_codebleu=Mock()),
+            "rewards.reward_helper": SimpleNamespace(PreTrainedTokenizerBase=object),
+            "rewards.ruff_linter_reward": SimpleNamespace(ruff_linter_reward=self.ruff),
+            "rewards.sql_rewards": SimpleNamespace(sql_outcome_reward=lambda *args: None),
+        }
+        spec = importlib.util.spec_from_file_location("test_rewards", PROJECT / "rewards/extra_rewards.py")
+        self.registry = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, dependencies):
+            spec.loader.exec_module(self.registry)
+
+    def test_default_reward_groups_and_weights(self):
+        framework = json.loads((PROJECT / "config/hyperparams.json").read_text())["framework"]
+        r = self.registry
+        for task, expected in {
+            "sql": ([], [(r.sql_outcome_reward, 1.0)]),
+            "robo": ([(r.ruff_linter_reward, 0.1)], [(r.robo_instruct_sim_reward, 0.8)]),
+            "code_gen": ([(r.ruff_linter_reward, 0.1)], [(r.calculate_dfg_match, 0.1), (r.calculate_pass_at_k, 0.7)]),
+        }.items():
+            with self.subTest(task=task):
+                config = framework[task]
+                functions = [getattr(r, name) for name in config["reward_functions"]]
+                self.assertEqual(group_rewards(functions, config["rewards_coef"]), expected)
+
+    def test_multiple_base_rewards_share_syntax_and_keep_their_weights(self):
+        responses, tokenizer, labels = Mock(), Mock(), Mock()
+        responses.shape = (1, 1)
+        def token_score(value):
+            result = Mock(shape=responses.shape)
+            result.to.return_value = value
+            return result
+
+        @base_reward
+        def second_reward(batch, processor, syntax, references, **kwargs):
+            self.assertEqual((batch, processor, syntax, references), (responses, tokenizer, -0.5, labels))
+            self.assertEqual(kwargs, {"is_eval": False})
+            return token_score(4.0)
+
+        self.ruff.return_value = (token_score(-1.0), [])
+        task = self.registry.calculate_dfg_match
+        base, remaining = group_rewards([task, second_reward, self.registry.ruff_linter_reward], [0.7, 0.5, 0.25])
+        self.assertEqual(remaining, [(task, 0.7)])
+        args = (responses, tokenizer, token_score(-1.0), 0.5)
+        self.assertEqual(base_token_scores(*args, [], labels), -0.5)
+        self.ruff.assert_not_called()
+        self.assertEqual(base_token_scores(*args, base, labels, is_eval=False), 1.25)
+        self.ruff.assert_called_once_with(responses, tokenizer)
+
+
 @unittest.skipIf(torch is None, "torch is not installed; run in the training environment")
 class SQLSynCodeTests(unittest.TestCase):
     def setUp(self):
@@ -96,7 +153,7 @@ class SQLSynCodeTests(unittest.TestCase):
         torch.testing.assert_close(processor.get_scores(), torch.zeros(2, 1))
         self.engine.is_valid.assert_not_called()
 
-    def test_sql_processor_is_enabled_and_ruff_stays_disabled_in_both_wrappers(self):
+    def test_sql_processor_respects_coefficient_in_both_wrappers(self):
         for filename in WRAPPERS:
             for sql_task, coefficient in ((True, 0.1), (True, 0.0), (False, 0.1)):
                 with self.subTest(filename=filename, sql_task=sql_task, coefficient=coefficient):
@@ -104,14 +161,17 @@ class SQLSynCodeTests(unittest.TestCase):
                     start = next(i for i, node in enumerate(init.body)
                                  if isinstance(node, ast.Assign)
                                  and ast.unparse(node.targets[0]) == "self.syncode_logits_processor")
-                    factory, ruff = Mock(), Mock()
+                    factory = Mock()
                     trainer = SimpleNamespace(sql_task=sql_task, syncode_coef=coefficient,
                                               args=SimpleNamespace(local_rollout_forward_batch_size=2))
                     namespace = {"self": trainer, "dataset_helper": SimpleNamespace(tokenizer=self.tokenizer),
-                                 "SyncodeLogitsListWrapper": factory, "ruff_linter_reward": ruff}
+                                 "SyncodeLogitsListWrapper": factory}
                     exec(compile(ast.Module(body=init.body[start:], type_ignores=[]), filename, "exec"), namespace)
-                    factory.assert_called_once_with(self.tokenizer, 2, language="sql" if sql_task else "python")
-                    self.assertIs(trainer.linter_function, None if sql_task else ruff)
+                    if sql_task and coefficient == 0:
+                        factory.assert_not_called()
+                        self.assertIsNone(trainer.syncode_logits_processor)
+                    else:
+                        factory.assert_called_once_with(self.tokenizer, 2, language="sql" if sql_task else "python")
 
     def test_sql_rollout_receives_processor_in_both_wrappers(self):
         for filename in WRAPPERS:
@@ -131,28 +191,19 @@ class SQLSynCodeTests(unittest.TestCase):
                 exec(compile(ast.Module(body=[assignment], type_ignores=[]), filename, "exec"), namespace)
                 self.assertEqual(generate.call_args.args[-1], [self.processor])
 
-    def test_sql_training_uses_python_weighting_without_running_ruff(self):
-        for filename in WRAPPERS:
-            with self.subTest(filename=filename):
-                train = trainer_methods(filename)["train"]
-                branch = next(node for node in ast.walk(train)
-                              if isinstance(node, ast.If) and ast.unparse(node.test) == "self.sql_task"
-                              and any(isinstance(call, ast.Call) and ast.unparse(call.func) == "self.linter_function"
-                                      for statement in node.orelse for call in ast.walk(statement)))
-                ruff = Mock(side_effect=AssertionError("Ruff must not run for SQL"))
-                responses = torch.tensor([[2, 3, 1]])
-                syntax = torch.tensor([[1., -1., 1.]])
-                namespace = {"torch": torch, "self": SimpleNamespace(sql_task=True, syncode_coef=0.1,
-                                                                      linter_function=ruff),
-                             "postprocessed_response": responses, "syncode_score": syntax,
-                             "processing_class": self.tokenizer}
-                exec(compile(ast.Module(body=[branch], type_ignores=[]), filename, "exec"), namespace)
-                torch.testing.assert_close(namespace["score"], torch.tensor([[0.1, -0.1, 0.1]]))
-                ruff.assert_not_called()
-                namespace["self"] = SimpleNamespace(sql_task=False, syncode_coef=0.1, linter_coef=0.1,
-                                                    linter_function=Mock(return_value=(torch.full_like(syntax, 2), None)))
-                exec(compile(ast.Module(body=[branch], type_ignores=[]), filename, "exec"), namespace)
-                torch.testing.assert_close(namespace["score"], torch.tensor([[0.3, 0.1, 0.3]]))
+    def test_token_scores_with_and_without_ruff(self):
+        responses = torch.tensor([[2, 3, 1]])
+        syntax = torch.tensor([[1., -1., 1.]])
+        lint = torch.tensor([[-1., -1., 1.]])
+        ruff = Mock(return_value=lint)
+        args = (responses, self.tokenizer, syntax, 0.1)
+        torch.testing.assert_close(base_token_scores(*args, [], None), 0.1 * syntax)
+        torch.testing.assert_close(base_token_scores(responses, self.tokenizer, None, 0.0, [], None),
+                                   torch.zeros_like(responses, dtype=torch.bfloat16))
+        ruff.assert_not_called()
+        torch.testing.assert_close(base_token_scores(*args, [(ruff, 0.1)], None),
+                                   0.1 * lint + 0.1 * syntax, rtol=0, atol=0)
+        ruff.assert_called_once()
 
     def test_rollout_helper_collects_existing_per_token_scores(self):
         filename = "wrappers/wrapper_utils.py"
@@ -178,11 +229,6 @@ class SQLSynCodeTests(unittest.TestCase):
             self.assertEqual(call.args, ())
         torch.testing.assert_close(result[2], torch.ones(2, 2))
 
-    def test_sql_syntax_weight_is_enabled_without_ruff(self):
-        framework = json.loads((PROJECT / "config/hyperparams.json").read_text())["framework"]
-        sql = framework["sql"]
-        self.assertEqual(sql["syncode_coef"], framework["code_gen"]["syncode_coef"])
-        self.assertEqual(sql["linter_coef"], 0.0)
 
 
 if __name__ == "__main__":

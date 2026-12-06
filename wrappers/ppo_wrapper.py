@@ -11,7 +11,7 @@ from trl import (
     PPOConfig,
     ScriptArguments)
 from rl_datasets.dataset_helper import BaseDatasetHelper
-from rewards.ruff_linter_reward import ruff_linter_reward
+from rewards.reward_stages import base_token_scores, group_rewards
 
 class PPOWrapper(PPOTrainer):
     def __init__(self, script_args : ScriptArguments, model_args : ModelConfig, ppo_args : PPOConfig, dataset_helper : BaseDatasetHelper,
@@ -26,11 +26,11 @@ class PPOWrapper(PPOTrainer):
         self.target_feature_name = dataset_helper.target_feature_name
         self.model_input_size = dataset_helper.model_input_size
 
-        self.reward_functions = reward_functions
         self.use_extra_rewards = framework_params['use_extra_rewards']
         self.syncode_coef = framework_params['syncode_coef']
-        self.linter_coef = framework_params['linter_coef']
-        self.rewards_coefs = framework_params['rewards_coef']
+        self.base_rewards, self.weighted_rewards = group_rewards(
+            reward_functions, framework_params["rewards_coef"] if self.use_extra_rewards else []
+        )
         self.sql_task = framework_params.get("task") == "sql"
         self.reward_kwargs = getattr(dataset_helper, "reward_kwargs", {})
 
@@ -84,9 +84,6 @@ class PPOWrapper(PPOTrainer):
                 dataset_helper.tokenizer, self.args.local_rollout_forward_batch_size,
                 language="sql" if self.sql_task else "python",
             )
-        self.linter_function = None
-        if not self.sql_task:
-            self.linter_function = ruff_linter_reward
 
     def train(self):
         args = self.args
@@ -230,17 +227,6 @@ class PPOWrapper(PPOTrainer):
                     )
                     value = full_value[:, context_length - 1 : -1].squeeze(-1)
 
-                    if self.sql_task:
-                        score = torch.zeros_like(postprocessed_response, dtype=torch.bfloat16)
-                        if syncode_score is not None:
-                            score = self.syncode_coef * syncode_score.to(postprocessed_response.device)
-                    else:
-                        score, _ = self.linter_function(
-                                postprocessed_response,
-                                processing_class
-                            )
-                        score = self.linter_coef * score.to(syncode_score.device) + self.syncode_coef * syncode_score
-
                     if unit_tests is not None:
                         kwargs = {
                             "unit_tests": unit_test,
@@ -252,9 +238,11 @@ class PPOWrapper(PPOTrainer):
                         kwargs.update(self.reward_kwargs)
                         kwargs["reward_metadata"] = data["reward_metadata"][i:i + args.local_rollout_forward_batch_size]
 
+                    score = base_token_scores(postprocessed_response, processing_class, syncode_score,
+                                              self.syncode_coef, self.base_rewards, label, **kwargs)
                     if self.use_extra_rewards:
                         rewards = torch.zeros_like(score, dtype=torch.bfloat16).to(postprocessed_response.device)
-                        for reward_function, reward_coef in zip(self.reward_functions, self.rewards_coefs):
+                        for reward_function, reward_coef in self.weighted_rewards:
                             rewards += reward_coef * reward_function(postprocessed_response, processing_class, score, label, **kwargs)
 
                         score = rewards.to(score.device) + score
@@ -513,6 +501,7 @@ class PPOWrapper(PPOTrainer):
             do_sample=True
         )
 
+        rlhf_reward = torch.zeros((), dtype=torch.bfloat16, device=self.accelerator.device)
         table = defaultdict(list)
         with unwrap_model_for_generation(
             self.model, self.accelerator, gather_deepspeed3_params=self.args.ds3_gather_for_generation
@@ -549,17 +538,6 @@ class PPOWrapper(PPOTrainer):
                         gather_object(processing_class.batch_decode(postprocessed_response, skip_special_tokens=True))
                     )
 
-                    scores, _ = self.linter_function(
-                            postprocessed_response,
-                            processing_class
-                        )
-
-                    scores = self.linter_coef * scores.to(postprocessed_response.device) + self.syncode_coef * syncode_scores.to(postprocessed_response.device)
-
-                    table["scores"].extend(self.accelerator.gather_for_metrics(scores).float().cpu().numpy())
-
-                    end_score = scores
-                    seprate_rewards = []
                     if unit_tests is not None:
                         kwargs = {
                             "unit_tests": unit_tests,
@@ -567,9 +545,17 @@ class PPOWrapper(PPOTrainer):
                         }
                     else:
                         kwargs = {"is_eval": False}
+
+                    scores = base_token_scores(postprocessed_response, processing_class, syncode_scores,
+                                               self.syncode_coef, self.base_rewards, labels, **kwargs)
+
+                    table["scores"].extend(self.accelerator.gather_for_metrics(scores).float().cpu().numpy())
+
+                    end_score = scores
+                    seprate_rewards = []
                     if self.use_extra_rewards:
                         rewards = torch.zeros_like(scores, dtype=torch.bfloat16).to(postprocessed_response.device)
-                        for reward_function, reward_coef in zip(self.reward_functions, self.rewards_coefs):
+                        for reward_function, reward_coef in self.weighted_rewards:
                             r = reward_coef * reward_function(postprocessed_response, processing_class, scores, labels, **kwargs)
                             seprate_rewards.append(r)
                             rewards += r
@@ -745,8 +731,12 @@ class PPOWrapper(PPOTrainer):
                         print(postprocessed_response_decoded[idx])
                         print(
                             "--------------------------------------------------------------------------------------------------------------------------")
-                        rewards, violations = self.linter_function([postprocessed_response[idx]], processing_class)
-                        rewards = rewards.to(syncode_scores.device) + syncode_scores[idx]
+                        # This diagnostic displays the unweighted token scores.
+                        unweighted = [(function, 1.0) for function, _ in self.base_rewards]
+                        row = slice(idx, idx + 1)
+                        kwargs = {"unit_tests": batch["unit_tests"][row]} if "unit_tests" in batch else {}
+                        rewards = base_token_scores(postprocessed_response[row], processing_class,
+                                                   syncode_scores[row], 1.0, unweighted, labels[row], **kwargs)
 
                         attention_mask = rewards > 0.0
                         attention_mask = attention_mask.to(postprocessed_response.device)
@@ -761,7 +751,10 @@ class PPOWrapper(PPOTrainer):
                         print(labels_decoded[idx])
                         att = labels[idx] != processing_class.eos_token_id
                         test_reward = torch.where(att, 1.0, 0.0)
-                        test = self.reward_functions[0]([postprocessed_response[idx]],rewards, processing_class)
-                        print(test)
+                        if self.weighted_rewards:
+                            reward_function, _ = self.weighted_rewards[0]
+                            test = reward_function(postprocessed_response[idx:idx + 1], processing_class,
+                                                   rewards, labels[idx:idx + 1], **kwargs)
+                            print(test)
                         print(
                             "--------------------------------------------------------------------------------------------------------------------------")

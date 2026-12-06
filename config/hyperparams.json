@@ -152,7 +152,6 @@
         "sql_outcome_reward"
       ],
       "syncode_coef": 0.0,
-      "linter_coef": 0.0,
       "rewards_coef": [
         1.0
       ]
@@ -160,21 +159,21 @@
     "robo": {
       "use_extra_rewards": true,
       "reward_functions": [
+        "ruff_linter_reward",
         "robo_instruct_sim_reward"
       ],
       "syncode_coef": 0.1,
-      "linter_coef": 0.1,
-      "rewards_coef": [0.8]
+      "rewards_coef": [0.1, 0.8]
     },
     "code_gen": {
       "use_extra_rewards": true,
       "reward_functions": [
+        "ruff_linter_reward",
         "calculate_dfg_match",
         "calculate_pass_at_k"
       ],
       "syncode_coef": 0.1,
-      "linter_coef": 0.1,
-      "rewards_coef": [0.1, 0.7]
+      "rewards_coef": [0.1, 0.1, 0.7]
     }
   }
 
