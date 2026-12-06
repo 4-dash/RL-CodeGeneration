@@ -9,7 +9,6 @@ from codebleu import calc_codebleu
 from rewards.reward_helper import *
 from rewards.reward_stages import base_reward
 from rewards.ruff_linter_reward import ruff_linter_reward as _score_with_ruff
-from rewards.sql_rewards import sql_outcome_reward
 
 @base_reward
 def ruff_linter_reward(responses, processing_class, scores, labels, **kwargs):

@@ -2,6 +2,7 @@ import json
 import os
 from trl import ModelConfig, RLOOConfig, ScriptArguments, PPOConfig
 from rewards.extra_rewards import *
+from rewards.sql_rewards import SQL_REWARD_FUNCTIONS
 
 from huggingface_hub import snapshot_download
 
@@ -16,7 +17,8 @@ def get_deepspeed(path="config/deepspeed.json"):
     return json.load(open(path))
 
 def parse_json_file(path="config/hyperparams.json", params="ppo", framework_params="code_gen"):
-    json_file = json.load(open(path))
+    with open(path) as config_file:
+        json_file = json.load(config_file)
 
     params = json_file[params]
     script_args = ScriptArguments(**params["ScriptArguments"])
@@ -36,9 +38,14 @@ def parse_json_file(path="config/hyperparams.json", params="ppo", framework_para
         )
 
     framework_params = json_file["framework"][framework_params]
-    use_extra_rewards = framework_params["use_extra_rewards"]
     reward_functions = []
-    if use_extra_rewards:
-        reward_functions = [globals()[reward_name] for reward_name in framework_params["reward_functions"]]
+    if framework_params["use_extra_rewards"]:
+        names = framework_params["reward_functions"]
+        registry = globals() | SQL_REWARD_FUNCTIONS if framework_params.get("task") == "sql" else globals()
+        reward_functions = [registry[name] for name in names]
+        if len(names) != len(framework_params["rewards_coef"]):
+            raise ValueError("Each reward must have one coefficient")
+        if framework_params.get("task") == "sql" and len(names) != len(set(names)):
+            raise ValueError("Duplicate SQL reward")
 
     return training_args, model_args, script_args,framework_params, reward_functions

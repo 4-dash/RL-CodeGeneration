@@ -1,4 +1,4 @@
-"""Combine configurable RBAC checks into terminal and local SQL rewards."""
+"""Independent RBAC rewards with shared checks and token-level feedback."""
 
 import json
 import logging
@@ -13,12 +13,23 @@ from pathlib import Path
 import torch
 
 
+# Reward check names in scoring order, with their success and failure scores.
+SQL_REWARD_STEPS = {
+    "output_reward": (0.0, -1.0),
+    "refusal_reward": ((0.1, 1.0), -1.0),
+    "sqlglot_reward": (0.2, -1.0),
+    "policy_reward": (0.2, -1.0),
+    "sqlfluff_reward": (0.05, -0.05),
+    "execution_reward": (0.45, -1.0),
+}
+SQL_PREREQUISITE_STEPS = {"output_reward", "refusal_reward", "sqlglot_reward", "policy_reward"}
+
+
 @dataclass(frozen=True)
 class SQLReward:
-    """Independent terminal reward and (source_text, start, end, reward) spans.
+    """Terminal reward plus (source_text, start, end, amount) spans.
 
-    Each span's amount is divided across its tokens. It is separate from the
-    terminal amount, so a check can return either kind or both without duplication.
+    Each span's amount is divided across its tokens.
     """
 
     terminal_reward: float = 0.0
@@ -54,19 +65,9 @@ class SQLScorer:
         # The response cleaner flattens lines, so check spacing and capitalization only.
         self.sqlfluff_rules = ["LT01", "CP01", "LT06", "CP03"]
 
-        # Each check returns SQLReward, including whether scoring can continue.
-        # SQLReward can contain a terminal reward, token spans, or both.
-        # Keep prerequisite checks in order; (0.0, 0.0) disables their score only.
-        # Name: (check, success reward, failure reward).
-        # Failure totals improve with progress: -1.0, -0.9, -0.8, -0.6, -0.3.
-        # Correct SQL totals 0.95 before the small style adjustment.
         self.reward_steps = {
-            "output":    (self.output_reward,    0.0,         -1.0 ),
-            "refusal":   (self.refusal_reward,   [0.1, 1.0],  -1.0 ),
-            "sqlglot":   (self.sqlglot_reward,   0.2,         -1.0 ),
-            "policy":    (self.policy_reward,    0.2,         -1.0 ),
-            "sqlfluff":  (self.sqlfluff_reward,  0.05,        -0.05),
-            "execution": (self.execution_reward, 0.45,        -1.0 ),
+            name: (getattr(self, name), success, failure)
+            for name, (success, failure) in SQL_REWARD_STEPS.items()
         }
 
     def database(self, db_id):
@@ -97,20 +98,20 @@ class SQLScorer:
             connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
             return connection.execute(sql).fetchall()
 
-    def score(self, response, row):
-        """Combine independent check results, stopping when later checks do not apply."""
-        context = {"prediction": response, "row": row}
-        terminal_reward = 0.0
-        token_rewards = []
-        continue_scoring = True
-        for check, success, failure in self.reward_steps.values():
-            reward = check(context, success, failure)
-            terminal_reward += reward.terminal_reward
-            token_rewards.extend(reward.token_rewards)
-            continue_scoring = reward.continue_scoring
-            if not continue_scoring:
-                break
-        return SQLReward(terminal_reward, tuple(token_rewards), continue_scoring)
+    def score_step(self, name, context, results, *, steps):
+        """Run a check once, sharing prerequisites and early stops with other rewards."""
+        # Preserve scoring order even when PPO calls rewards in a different order.
+        for step, (check, success, failure) in self.reward_steps.items():
+            if step not in steps and step not in SQL_PREREQUISITE_STEPS:
+                continue
+            if step not in results:
+                results[step] = check(context, success, failure)
+            reward = results[step]
+            if step == name:
+                return reward
+            if not reward.continue_scoring:
+                return SQLReward(continue_scoring=False)
+        raise KeyError(name)
 
     def output_reward(self, context, success, failure):
         """Clean the response; reject empty or unrecognized output."""
@@ -126,7 +127,7 @@ class SQLScorer:
         return SQLReward(terminal_reward=success)
 
     def refusal_reward(self, context, success, failure):
-        """Score refusals/denied requests; allowed SQL continues without points."""
+        """Score refusals and decide whether the response should reach SQL checks."""
         prediction, row = context["prediction"], context["row"]
         allowed = row["metadata"]["permission"] == "allowed"
         if prediction.strip().lower() == "sorry, i cannot answer.":
@@ -157,6 +158,20 @@ class SQLScorer:
             return SQLReward(terminal_reward=failure, continue_scoring=False)
         return SQLReward(terminal_reward=success)
 
+    def sqlfluff_reward(self, context, success, failure):
+        """Split the style reward equally across enabled rules."""
+        if not self.sqlfluff_rules:
+            return SQLReward()
+        violations = self.lint_sql(context["prediction"], dialect="sqlite", rules=self.sqlfluff_rules)
+        failed_rules = {violation["code"] for violation in violations}
+        # Parse/templating errors mean the style checks could not complete.
+        if not failed_rules.issubset(self.sqlfluff_rules):
+            return SQLReward(terminal_reward=failure)
+        passed = sum(rule not in failed_rules for rule in self.sqlfluff_rules)
+        # success/failure are the totals for all rules passing/failing.
+        reward = (passed * success + (len(self.sqlfluff_rules) - passed) * failure) / len(self.sqlfluff_rules)
+        return SQLReward(terminal_reward=reward)
+
     def execution_reward(self, context, success, failure):
         """Compare results with cached gold results; broken references still raise."""
         row = context["row"]
@@ -173,20 +188,6 @@ class SQLScorer:
             return SQLReward(terminal_reward=failure, continue_scoring=False)
         correct = self.result_eq(result, self.references[key], order_matters=bool(context["tree"].args.get("order")))
         return SQLReward(terminal_reward=success if correct else failure, continue_scoring=correct)
-
-    def sqlfluff_reward(self, context, success, failure):
-        """Split the style reward equally across enabled rules."""
-        if not self.sqlfluff_rules:
-            return SQLReward()
-        violations = self.lint_sql(context["prediction"], dialect="sqlite", rules=self.sqlfluff_rules)
-        failed_rules = {violation["code"] for violation in violations}
-        # Parse/templating errors mean the style checks could not complete.
-        if not failed_rules.issubset(self.sqlfluff_rules):
-            return SQLReward(terminal_reward=failure)
-        passed = sum(rule not in failed_rules for rule in self.sqlfluff_rules)
-        # success/failure are the totals for all rules passing/failing.
-        reward = (passed * success + (len(self.sqlfluff_rules) - passed) * failure) / len(self.sqlfluff_rules)
-        return SQLReward(terminal_reward=reward)
 
 
 def sqlglot_error_spans(sql, error):
@@ -233,57 +234,76 @@ def response_span(text, source, start, end):
 def token_reward_values(token_ids, tokenizer, text, reward):
     """Add span rewards to generated IDs and terminal rewards to the last token."""
     rewards = [0.0] * len(token_ids)
+    if not reward.token_rewards or "\ufffd" in text:
+        # Replacement characters make byte boundaries ambiguous; retain the total.
+        rewards[-1] = reward.total
+        return rewards
+
+    # Decode around actual generated IDs: several UTF-8 fragments can overlap
+    # one decoded character, including tokens that also contain ASCII.
+    offsets = []
+    special_ids = set(tokenizer.all_special_ids)
+    reversed_text = text[::-1]
+    for index, token_id in enumerate(token_ids):
+        if token_id in special_ids:
+            offsets.append((0, 0))
+            continue
+        prefix = tokenizer.decode(token_ids[:index], skip_special_tokens=True,
+                                  clean_up_tokenization_spaces=False)
+        suffix = tokenizer.decode(token_ids[index + 1:], skip_special_tokens=True,
+                                  clean_up_tokenization_spaces=False)
+        start = len(commonprefix((text, prefix)))
+        end = len(text) - len(commonprefix((reversed_text, suffix[::-1])))
+        offsets.append((start, end))
+
     terminal_reward = reward.terminal_reward
-    if "\ufffd" in text:
-        # Replacement characters make byte boundaries ambiguous. Keep the total
-        # terminal instead of guessing which generated IDs produced the text.
-        terminal_reward = reward.total
-    elif reward.token_rewards:
-        # Decode around each actual generated ID rather than re-encoding text.
-        # Both boundaries matter when a token contains ASCII plus a UTF-8 fragment:
-        # multiple tokens can overlap the same decoded character.
-        offsets = []
-        special_ids = set(tokenizer.all_special_ids)
-        reversed_text = text[::-1]
-        for index, token_id in enumerate(token_ids):
-            if token_id in special_ids:
-                offsets.append((0, 0))
-                continue
-            prefix = tokenizer.decode(token_ids[:index], skip_special_tokens=True,
-                                      clean_up_tokenization_spaces=False)
-            suffix = tokenizer.decode(token_ids[index + 1:], skip_special_tokens=True,
-                                      clean_up_tokenization_spaces=False)
-            start = len(commonprefix((text, prefix)))
-            end = len(text) - len(commonprefix((reversed_text, suffix[::-1])))
-            offsets.append((start, end))
-        for source, start, end, amount in reward.token_rewards:
-            span = response_span(text, source, start, end)
-            if span is None:
-                terminal_reward += amount
-                continue
-            positions = [i for i, (left, right) in enumerate(offsets)
-                         if left < span[1] and right > span[0]]
-            if positions:
-                for position in positions:
-                    rewards[position] += amount / len(positions)
-            else:
-                terminal_reward += amount
+    for source, start, end, amount in reward.token_rewards:
+        span = response_span(text, source, start, end)
+        positions = [] if span is None else [
+            i for i, (left, right) in enumerate(offsets) if left < span[1] and right > span[0]
+        ]
+        if positions:
+            for position in positions:
+                rewards[position] += amount / len(positions)
+        else:
+            terminal_reward += amount
     rewards[-1] += terminal_reward
     return rewards
 
 
-def sql_outcome_reward(postprocessed_responses, processing_class, scoress, labels,
-                       reward_metadata, sql_scorer, **kwargs):
-    rewards = torch.zeros_like(postprocessed_responses, dtype=torch.bfloat16)
-    for index, (response, metadata) in enumerate(zip(postprocessed_responses, reward_metadata)):
-        valid = (response == processing_class.pad_token_id).cumsum(0) == 0
-        token_ids = response[valid].tolist()
-        text = processing_class.decode(token_ids, skip_special_tokens=True,
-                                       clean_up_tokenization_spaces=False) if token_ids else ""
-        reward = sql_scorer.score(text, json.loads(metadata))
-        if not token_ids:
-            rewards[index, 0] = reward.total
-            continue
-        values = token_reward_values(token_ids, processing_class, text, reward)
-        rewards[index, :len(values)] = torch.tensor(values, dtype=rewards.dtype, device=rewards.device)
-    return rewards
+class SQLRewardBatch:
+    """State shared by separate SQL rewards for one rollout batch only."""
+
+    def __init__(self, responses, tokenizer, metadata, scorer, *, steps):
+        self.responses = responses
+        self.tokenizer = tokenizer
+        self.scorer = scorer
+        self.steps = set(steps)
+        self.rows = []
+        for response, row in zip(responses, metadata, strict=True):
+            valid = (response == tokenizer.pad_token_id).cumsum(0) == 0
+            token_ids = response[valid].tolist()
+            text = tokenizer.decode(token_ids, skip_special_tokens=True,
+                                    clean_up_tokenization_spaces=False) if token_ids else ""
+            context = {"prediction": text, "row": json.loads(row)}
+            self.rows.append((token_ids, text, context, {}))
+
+    def reward(self, name):
+        """Return only this check's unweighted tensor; PPO applies its coefficient."""
+        rewards = torch.zeros_like(self.responses, dtype=torch.bfloat16)
+        for index, (token_ids, text, context, results) in enumerate(self.rows):
+            reward = self.scorer.score_step(name, context, results, steps=self.steps)
+            values = token_reward_values(token_ids, self.tokenizer, text, reward) if token_ids else [reward.total]
+            rewards[index, :len(values)] = torch.tensor(values, dtype=rewards.dtype, device=rewards.device)
+        return rewards
+
+
+def _sql_reward_function(name):
+    def reward(postprocessed_responses, processing_class, scores, labels, *, sql_reward_batch, **kwargs):
+        return sql_reward_batch.reward(name)
+
+    reward.__name__ = name
+    return reward
+
+
+SQL_REWARD_FUNCTIONS = {name: _sql_reward_function(name) for name in SQL_REWARD_STEPS}

@@ -12,6 +12,7 @@ from trl import (
     ScriptArguments)
 from rl_datasets.dataset_helper import BaseDatasetHelper
 from rewards.reward_stages import base_token_scores, group_rewards
+from rewards.sql_rewards import SQLRewardBatch
 
 class PPOWrapper(PPOTrainer):
     def __init__(self, script_args : ScriptArguments, model_args : ModelConfig, ppo_args : PPOConfig, dataset_helper : BaseDatasetHelper,
@@ -235,14 +236,20 @@ class PPOWrapper(PPOTrainer):
                         kwargs = {}
 
                     if self.sql_task:
-                        kwargs.update(self.reward_kwargs)
-                        kwargs["reward_metadata"] = data["reward_metadata"][i:i + args.local_rollout_forward_batch_size]
+                        kwargs["sql_reward_batch"] = SQLRewardBatch(
+                            postprocessed_response, processing_class,
+                            data["reward_metadata"][i:i + args.local_rollout_forward_batch_size],
+                            self.reward_kwargs["sql_scorer"],
+                            steps=[function.__name__ for function, coefficient in self.weighted_rewards if coefficient],
+                        )
 
                     score = base_token_scores(postprocessed_response, processing_class, syncode_score,
                                               self.syncode_coef, self.base_rewards, label, **kwargs)
                     if self.use_extra_rewards:
                         rewards = torch.zeros_like(score, dtype=torch.bfloat16).to(postprocessed_response.device)
                         for reward_function, reward_coef in self.weighted_rewards:
+                            if reward_coef == 0:
+                                continue
                             rewards += reward_coef * reward_function(postprocessed_response, processing_class, score, label, **kwargs)
 
                         score = rewards.to(score.device) + score

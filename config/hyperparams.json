@@ -149,12 +149,15 @@
       "task": "sql",
       "use_extra_rewards": true,
       "reward_functions": [
-        "sql_outcome_reward"
+        "output_reward",
+        "refusal_reward",
+        "sqlglot_reward",
+        "policy_reward",
+        "sqlfluff_reward",
+        "execution_reward"
       ],
       "syncode_coef": 0.0,
-      "rewards_coef": [
-        1.0
-      ]
+      "rewards_coef": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     },
     "robo": {
       "use_extra_rewards": true,

@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -27,6 +28,7 @@ def trainer_methods(filename):
 
 with patch.dict(sys.modules, {"torch": torch or SimpleNamespace()}):
     from rewards.reward_stages import base_reward, base_token_scores, group_rewards
+    from rewards.sql_rewards import SQL_REWARD_STEPS
 
 
 class RewardStageTests(unittest.TestCase):
@@ -37,25 +39,59 @@ class RewardStageTests(unittest.TestCase):
             "codebleu": SimpleNamespace(calc_codebleu=Mock()),
             "rewards.reward_helper": SimpleNamespace(PreTrainedTokenizerBase=object),
             "rewards.ruff_linter_reward": SimpleNamespace(ruff_linter_reward=self.ruff),
-            "rewards.sql_rewards": SimpleNamespace(sql_outcome_reward=lambda *args: None),
+            "trl": SimpleNamespace(ModelConfig=SimpleNamespace, RLOOConfig=SimpleNamespace,
+                                   ScriptArguments=SimpleNamespace, PPOConfig=SimpleNamespace),
+            "huggingface_hub": SimpleNamespace(snapshot_download=Mock()),
         }
         spec = importlib.util.spec_from_file_location("test_rewards", PROJECT / "rewards/extra_rewards.py")
         self.registry = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, dependencies):
             spec.loader.exec_module(self.registry)
+            with patch.dict(sys.modules, {"rewards.extra_rewards": self.registry}):
+                spec = importlib.util.spec_from_file_location("test_reward_config", PROJECT / "utils.py")
+                self.config_loader = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(self.config_loader)
 
     def test_default_reward_groups_and_weights(self):
-        framework = json.loads((PROJECT / "config/hyperparams.json").read_text())["framework"]
+        path = PROJECT / "config/hyperparams.json"
         r = self.registry
         for task, expected in {
-            "sql": ([], [(r.sql_outcome_reward, 1.0)]),
             "robo": ([(r.ruff_linter_reward, 0.1)], [(r.robo_instruct_sim_reward, 0.8)]),
             "code_gen": ([(r.ruff_linter_reward, 0.1)], [(r.calculate_dfg_match, 0.1), (r.calculate_pass_at_k, 0.7)]),
         }.items():
             with self.subTest(task=task):
-                config = framework[task]
-                functions = [getattr(r, name) for name in config["reward_functions"]]
+                *_, config, functions = self.config_loader.parse_json_file(path, "ppo_code_gen", task)
                 self.assertEqual(group_rewards(functions, config["rewards_coef"]), expected)
+
+        *_, config, functions = self.config_loader.parse_json_file(path, "ppo_sql", "sql")
+        base, remaining = group_rewards(functions, config["rewards_coef"])
+        self.assertEqual(base, [])
+        self.assertEqual([function.__name__ for function, _ in remaining], list(SQL_REWARD_STEPS))
+        self.assertEqual([weight for _, weight in remaining], [1.0] * 6)
+        self.assertEqual(config["reward_functions"], list(SQL_REWARD_STEPS))
+
+    def test_removing_sql_reward_and_coefficient_preserves_other_weights(self):
+        path = PROJECT / "config/hyperparams.json"
+        config = json.loads(path.read_text())
+        preset = config["framework"]["sql"]
+        preset["rewards_coef"][-2:] = [0.5, 0.75]
+        style_index = preset["reward_functions"].index("sqlfluff_reward")
+        del preset["reward_functions"][style_index]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "hyperparams.json"
+            path.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                self.config_loader.parse_json_file(path, "ppo_sql", "sql")
+
+            del preset["rewards_coef"][style_index]
+            path.write_text(json.dumps(config))
+            *_, framework, functions = self.config_loader.parse_json_file(path, "ppo_sql", "sql")
+        _, remaining = group_rewards(functions, framework["rewards_coef"])
+        self.assertEqual({function.__name__: weight for function, weight in remaining}, {
+            "output_reward": 1.0, "refusal_reward": 1.0, "sqlglot_reward": 1.0,
+            "policy_reward": 1.0, "execution_reward": 0.75,
+        })
+        self.assertEqual(framework["rewards_coef"], preset["rewards_coef"])
 
     def test_multiple_base_rewards_share_syntax_and_keep_their_weights(self):
         responses, tokenizer, labels = Mock(), Mock(), Mock()
