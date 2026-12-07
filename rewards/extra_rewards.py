@@ -7,6 +7,14 @@ import tempfile
 
 from codebleu import calc_codebleu
 from rewards.reward_helper import *
+from rewards.reward_stages import base_reward
+from rewards.ruff_linter_reward import ruff_linter_reward as _score_with_ruff
+
+@base_reward
+def ruff_linter_reward(responses, processing_class, scores, labels, **kwargs):
+    token_scores, _ = _score_with_ruff(responses, processing_class)
+    return token_scores
+
 
 def robo_instruct_sim_reward(postprocessed_responses, processing_class: PreTrainedTokenizerBase, scoress, labels, **kwargs):
     rewardss = []
