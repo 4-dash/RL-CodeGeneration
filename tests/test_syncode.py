@@ -17,11 +17,11 @@ except ImportError:
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-WRAPPERS = ("wrappers/ppo_wrapper.py", "ppowrapperwithlogs.py")
+PPO_WRAPPER = "wrappers/ppo_wrapper.py"
 
 
-def trainer_methods(filename):
-    tree = ast.parse((PROJECT / filename).read_text())
+def trainer_methods():
+    tree = ast.parse((PROJECT / PPO_WRAPPER).read_text())
     trainer = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PPOWrapper")
     return {node.name: node for node in trainer.body if isinstance(node, ast.FunctionDef)}
 
@@ -64,6 +64,7 @@ class RewardStageTests(unittest.TestCase):
                 self.assertEqual(group_rewards(functions, config["rewards_coef"]), expected)
 
         *_, config, functions = self.config_loader.parse_json_file(path, "ppo_sql", "sql")
+        self.assertEqual(config["syncode_coef"], 0.1)
         base, remaining = group_rewards(functions, config["rewards_coef"])
         self.assertEqual(base, [])
         self.assertEqual([function.__name__ for function, _ in remaining], list(SQL_REWARD_STEPS))
@@ -132,8 +133,11 @@ class SQLSynCodeTests(unittest.TestCase):
                 engine.tokenizer = tokenizer
                 self.grammar_engine = engine
 
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
         dependencies = {
-            "syncode": SimpleNamespace(SyncodeLogitsProcessor=Processor, Grammar=self.grammar, language_model=None),
+            "syncode": SimpleNamespace(SyncodeLogitsProcessor=Processor, Grammar=self.grammar,
+                                     common=SimpleNamespace(SYNCODE_CACHE=cache.name)),
             "syncode.grammar_mask.grammar_constrainer": SimpleNamespace(GrammarConstrainer=object),
             "transformers": SimpleNamespace(PreTrainedTokenizer=object),
         }
@@ -151,34 +155,31 @@ class SQLSynCodeTests(unittest.TestCase):
         original = logits.clone()
         self.assertIs(self.processor(torch.tensor([[5], [6]]), logits), logits)
         torch.testing.assert_close(logits, original)
-        self.assertEqual(self.engine.is_valid.call_count, 2)
+        self.engine.is_valid.assert_not_called()
 
-    def test_sql_uses_shared_helper_without_waiting_for_python_fences(self):
-        self.assertEqual(len(self.processor.logit_processors), 2)
-        for helper in self.processor.logit_processors:
-            self.assertIsInstance(helper, self.module.SyncodeLogitsProcessorHelper)
-        self.processor(torch.tensor([[50], [51]]), torch.randn(2, 12))
-        torch.testing.assert_close(self.processor.get_scores(), torch.ones(2, 1))
+    def test_sql_checks_actual_tokens_with_only_their_own_prefix(self):
+        calls = []
+        def check(prefix, token):
+            calls.append((prefix.tolist(), token.tolist()))
+            return token.item() != 9
+
+        self.engine.is_valid.side_effect = check
+        responses = torch.tensor([[2, 1, 0], [9, 3, 4]])
+        scores = self.processor.get_scores(responses)
+        torch.testing.assert_close(scores, torch.tensor([[1., 1., 0.], [-1., 1., 1.]]))
+        self.assertEqual(calls, [([[]], [2]), ([[2]], [1]), ([[]], [9]),
+                                 ([[9]], [3]), ([[9, 3]], [4])])
+        self.assertEqual(self.engine.reset.call_count, 2)
         self.tokenizer.batch_decode.assert_not_called()
 
-    def test_valid_and_invalid_token_rewards_use_python_scale_without_normalization(self):
-        self.engine.is_valid.side_effect = [True, False, True, False]
-        self.processor(torch.tensor([[50], [51]]), torch.randn(2, 12))
-        self.processor(torch.tensor([[50, 2], [51, 3]]), torch.randn(2, 12))
-        torch.testing.assert_close(self.processor.get_scores(), torch.tensor([[1., 1.], [-1., -1.]]))
+    def test_sql_ignores_tokens_after_padding_or_eos(self):
+        responses = torch.tensor([[0, 3], [1, 4]])
+        torch.testing.assert_close(self.processor.get_scores(responses), torch.tensor([[0., 0.], [1., 0.]]))
+        self.assertEqual(self.engine.is_valid.call_count, 1)
 
     def test_sql_refusals_have_no_special_exemption(self):
-        self.tokenizer.batch_decode.return_value = ["Sorry, I cannot answer."]
         self.engine.is_valid.return_value = False
-        self.processor(torch.tensor([[50, 9]]), torch.randn(1, 12))
-        torch.testing.assert_close(self.processor.get_scores(), torch.tensor([[-1.]]))
-
-    def test_smaller_rollout_resets_existing_helpers(self):
-        self.processor(torch.tensor([[50], [51]]), torch.randn(2, 12))
-        torch.testing.assert_close(self.processor.get_scores(), torch.ones(2, 1))
-        self.processor(torch.tensor([[52]]), torch.randn(1, 12))
-        torch.testing.assert_close(self.processor.get_scores(), torch.ones(1, 1))
-        self.assertEqual(self.engine.reset.call_count, 2)
+        torch.testing.assert_close(self.processor.get_scores(torch.tensor([[9]])), torch.tensor([[-1.]]))
 
     def test_python_default_keeps_existing_code_block_behavior(self):
         self.tokenizer.batch_decode = Mock(return_value=[""])
@@ -189,43 +190,40 @@ class SQLSynCodeTests(unittest.TestCase):
         torch.testing.assert_close(processor.get_scores(), torch.zeros(2, 1))
         self.engine.is_valid.assert_not_called()
 
-    def test_sql_processor_respects_coefficient_in_both_wrappers(self):
-        for filename in WRAPPERS:
-            for sql_task, coefficient in ((True, 0.1), (True, 0.0), (False, 0.1)):
-                with self.subTest(filename=filename, sql_task=sql_task, coefficient=coefficient):
-                    init = trainer_methods(filename)["__init__"]
-                    start = next(i for i, node in enumerate(init.body)
-                                 if isinstance(node, ast.Assign)
-                                 and ast.unparse(node.targets[0]) == "self.syncode_logits_processor")
-                    factory = Mock()
-                    trainer = SimpleNamespace(sql_task=sql_task, syncode_coef=coefficient,
-                                              args=SimpleNamespace(local_rollout_forward_batch_size=2))
-                    namespace = {"self": trainer, "dataset_helper": SimpleNamespace(tokenizer=self.tokenizer),
-                                 "SyncodeLogitsListWrapper": factory}
-                    exec(compile(ast.Module(body=init.body[start:], type_ignores=[]), filename, "exec"), namespace)
-                    if sql_task and coefficient == 0:
-                        factory.assert_not_called()
-                        self.assertIsNone(trainer.syncode_logits_processor)
-                    else:
-                        factory.assert_called_once_with(self.tokenizer, 2, language="sql" if sql_task else "python")
+    def test_sql_processor_respects_coefficient(self):
+        for sql_task, coefficient in ((True, 0.1), (True, 0.0), (False, 0.1)):
+            with self.subTest(sql_task=sql_task, coefficient=coefficient):
+                init = trainer_methods()["__init__"]
+                start = next(i for i, node in enumerate(init.body)
+                             if isinstance(node, ast.Assign)
+                             and ast.unparse(node.targets[0]) == "self.syncode_logits_processor")
+                factory = Mock()
+                trainer = SimpleNamespace(sql_task=sql_task, syncode_coef=coefficient,
+                                          args=SimpleNamespace(local_rollout_forward_batch_size=2))
+                namespace = {"self": trainer, "dataset_helper": SimpleNamespace(tokenizer=self.tokenizer),
+                             "SyncodeLogitsListWrapper": factory}
+                exec(compile(ast.Module(body=init.body[start:], type_ignores=[]), PPO_WRAPPER, "exec"), namespace)
+                if sql_task and coefficient == 0:
+                    factory.assert_not_called()
+                    self.assertIsNone(trainer.syncode_logits_processor)
+                else:
+                    factory.assert_called_once_with(self.tokenizer, 2, language="sql" if sql_task else "python")
 
-    def test_sql_rollout_receives_processor_in_both_wrappers(self):
-        for filename in WRAPPERS:
-            with self.subTest(filename=filename):
-                train = trainer_methods(filename)["train"]
-                assignment = next(node for node in ast.walk(train)
-                                  if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
-                                  and ast.unparse(node.value.func) == "adjusted_batch_generation")
-                generate = Mock(return_value=(None, None, None))
-                namespace = {
-                    "self": SimpleNamespace(sql_task=True, syncode_logits_processor=self.processor),
-                    "unwrapped_model": SimpleNamespace(policy=object()), "queries": torch.tensor([[50]]),
-                    "args": SimpleNamespace(local_rollout_forward_batch_size=2),
-                    "processing_class": self.tokenizer, "generation_config": object(),
-                    "adjusted_batch_generation": generate,
-                }
-                exec(compile(ast.Module(body=[assignment], type_ignores=[]), filename, "exec"), namespace)
-                self.assertEqual(generate.call_args.args[-1], [self.processor])
+    def test_sql_rollout_receives_processor(self):
+        train = trainer_methods()["train"]
+        assignment = next(node for node in ast.walk(train)
+                          if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                          and ast.unparse(node.value.func) == "adjusted_batch_generation")
+        generate = Mock(return_value=(None, None, None))
+        namespace = {
+            "self": SimpleNamespace(sql_task=True, syncode_logits_processor=self.processor),
+            "unwrapped_model": SimpleNamespace(policy=object()), "queries": torch.tensor([[50]]),
+            "args": SimpleNamespace(local_rollout_forward_batch_size=2),
+            "processing_class": self.tokenizer, "generation_config": object(),
+            "adjusted_batch_generation": generate,
+        }
+        exec(compile(ast.Module(body=[assignment], type_ignores=[]), PPO_WRAPPER, "exec"), namespace)
+        self.assertEqual(generate.call_args.args[-1], [self.processor])
 
     def test_token_scores_with_and_without_ruff(self):
         responses = torch.tensor([[2, 3, 1]])
@@ -262,7 +260,7 @@ class SQLSynCodeTests(unittest.TestCase):
             )
         self.assertEqual(score.call_count, 2)
         for call in score.call_args_list:
-            self.assertEqual(call.args, ())
+            torch.testing.assert_close(call.args[0], torch.tensor([[2, 1]]))
         torch.testing.assert_close(result[2], torch.ones(2, 2))
 
 

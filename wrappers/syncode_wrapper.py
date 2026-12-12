@@ -1,6 +1,10 @@
-from syncode import SyncodeLogitsProcessor, Grammar, language_model
-from syncode.grammar_mask.grammar_constrainer import *
-from typing import Optional, Literal, Union, Callable
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Literal
+
+from filelock import FileLock
+from syncode import SyncodeLogitsProcessor, Grammar, common
+from syncode.grammar_mask.grammar_constrainer import GrammarConstrainer
 from transformers import PreTrainedTokenizer
 import torch
 from torch import nn
@@ -18,11 +22,22 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
 
         grammar = Grammar(language)
 
-        super().__init__(grammar, tokenizer, mode=mode)
-        self.logit_processors = [SyncodeLogitsProcessorHelper(self.grammar_engine, language) for _ in range(local_forward_batch_size)]
+        self.language = language
+        # SynCode writes its parser and mask pickle files in place. Serialize SQL
+        # initialization across workers sharing the same cache, including on retries.
+        cache_lock = FileLock(Path(common.SYNCODE_CACHE) / "sql-init.lock") if language == "sql" else nullcontext()
+        with cache_lock:
+            super().__init__(grammar, tokenizer, mode=mode)
+        if language != "sql":
+            self.logit_processors = [SyncodeLogitsProcessorHelper(self.grammar_engine) for _ in range(local_forward_batch_size)]
         self.input_size = 0
 
-    def get_scores(self):
+    def get_scores(self, responses=None):
+        if self.language == "sql":
+            if responses is None:
+                raise ValueError("SQL scoring requires generated response IDs")
+            return self._sql_scores(responses)
+
         rewards = []
         for idx in range(self.input_size):
             rewards.append(self.logit_processors[idx].get_scores())
@@ -30,7 +45,25 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
         self.grammar_engine.reset()
         return rewards
 
+    def _sql_scores(self, responses):
+        responses = responses.cpu()
+        rewards = torch.zeros_like(responses, dtype=torch.float32)
+        for row, response in enumerate(responses):
+            self.grammar_engine.reset()
+            self.grammar_engine.start_from = 0  # The prompt has already been removed.
+            for position, token in enumerate(response.tolist()):
+                if token == self.tokenizer.pad_token_id:
+                    break
+                prefix = response[:position].unsqueeze(0)
+                valid = self.grammar_engine.is_valid(prefix, response[position:position + 1])
+                rewards[row, position] = 1.0 if valid else -1.0
+                if token == self.tokenizer.eos_token_id:
+                    break
+        return rewards
+
     def __call__(self, input_idss: torch.LongTensor, scoress: torch.FloatTensor):
+        if self.language == "sql":
+            return scoress  # Score the model's actual draw once generation finishes.
         self.input_size = input_idss.size(0)
         for input_ids, scores, syncode in zip(input_idss, scoress, self.logit_processors):
             input_ids = input_ids.unsqueeze(0)
@@ -40,14 +73,10 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
 
 class SyncodeLogitsProcessorHelper:
 
-    def __init__(self,
-                 grammar_engine: GrammarConstrainer,
-                 language: Literal["python", "sql"] = "python",
-                 ):
+    def __init__(self, grammar_engine: GrammarConstrainer):
 
         self.do_sample = True
         self.grammar_engine = grammar_engine
-        self.language = language
         self.reward = []
         self.input_size = None
         self.start_from = 0
@@ -76,8 +105,6 @@ class SyncodeLogitsProcessorHelper:
             self.start_from = self.input_size
 
     def code_generation_started(self, input_ids: torch.LongTensor):
-        if self.language == "sql":
-            return True  # SQL prompts request raw output, without Python code fences.
         generated_text = input_ids[:, self.input_size:]
         generated_text = self.grammar_engine.tokenizer.batch_decode(generated_text)[0]
         if "```python" in generated_text:
@@ -89,8 +116,6 @@ class SyncodeLogitsProcessorHelper:
         return False
 
     def code_generation_finished(self, input_ids: torch.LongTensor):
-        if self.language == "sql":
-            return False  # Raw SQL has no closing code fence.
         generated_text = input_ids[:, self.input_size:]
         generated_text = self.grammar_engine.tokenizer.batch_decode(generated_text)[0]
         if "```" in generated_text:

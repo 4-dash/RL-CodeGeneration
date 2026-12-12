@@ -156,7 +156,7 @@
         "sqlfluff_reward",
         "execution_reward"
       ],
-      "syncode_coef": 0.0,
+      "syncode_coef": 0.1,
       "rewards_coef": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     },
     "robo": {

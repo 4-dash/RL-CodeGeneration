@@ -82,6 +82,9 @@ class SQLScorer:
         if len(trees) != 1 or not isinstance(trees[0], exp.Query):
             raise ValueError("Only a single SELECT query is supported in this iteration")
         tree = trees[0]
+        # SQLGlot accepts SELECT FROM t, but SQLite requires a result column.
+        if any(not select.expressions for select in tree.find_all(exp.Select)):
+            raise ValueError("SELECT requires a result column")
         if any(isinstance(node, (exp.Insert, exp.Update, exp.Delete, exp.Create, exp.Command))
                or node.args.get("into") or node.args.get("locks") for node in tree.walk()):
             raise ValueError("Write-state checking is deferred; modifying SQL is unsupported")

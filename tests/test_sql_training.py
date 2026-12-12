@@ -271,8 +271,9 @@ class SQLScoringTests(unittest.TestCase):
             self.skipTest("sqlglot is not installed; run in the training environment")
         self.scorer.sqlglot = sqlglot
         self.scorer.read_query = sql_rewards.SQLScorer.read_query.__get__(self.scorer)
-        raw = "```sql\nSELECT\n FROM t\n```"
-        sql = "SELECT FROM t"
+        # SQLGlot reports a source span for a missing table after FROM.
+        raw = "```sql\nSELECT x\n FROM\n```"
+        sql = "SELECT x FROM"
         with patch.object(self.scorer, "clean", return_value=sql):
             reward = self.score(raw, self.row())
             self.assertAlmostEqual(reward.total, -0.9)
@@ -281,6 +282,13 @@ class SQLScoringTests(unittest.TestCase):
             span = sql_rewards.response_span(raw, source, start, end)
             self.assertEqual(raw[slice(*span)], source[start:end])
         self.scorer.checker.check.assert_not_called()
+
+        # SQLGlot accepts empty projections without reporting an error span.
+        for empty in ("SELECT FROM t", "SELECT 1 WHERE EXISTS (SELECT FROM t)"):
+            with self.subTest(sql=empty):
+                reward = self.score(empty, self.row())
+                self.assertAlmostEqual(reward.terminal_reward, -0.9)
+                self.scorer.checker.check.assert_not_called()
 
     def test_failed_or_incomplete_policy_skips_all_execution(self):
         for access in ({"status": "BLOCK"}, {"status": "PASS", "not_checked": ["unknown"]}):

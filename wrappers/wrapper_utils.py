@@ -121,7 +121,7 @@ def adjusted_batch_generation(model: torch.nn.Module,
         query_responses.append(query_response)
         logitss.append(logits)
         if logits_processor is not None:
-            syncode_scores.append(logits_processor[0].get_scores())
+            syncode_scores.append(logits_processor[0].get_scores(query_response[:, query.shape[1]:]))
 
     # padding tensorseval_dataloader
     padded_query_responses = pad(query_responses, padding_value=pad_token_id, padding_side="right")

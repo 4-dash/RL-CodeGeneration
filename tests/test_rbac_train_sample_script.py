@@ -73,8 +73,8 @@ class SampleTrainingScriptTests(unittest.TestCase):
         self.assertEqual(len(runs), 2)
         samples = [json.loads((run / "sample.json").read_text()) for run in runs]
         self.assertEqual(samples[0], samples[1])
-        self.assertEqual(len(samples[0]), 5000)
-        self.assertEqual(len({row['id'] for row in samples[0]}), 5000)
+        self.assertEqual(len(samples[0]), 256)
+        self.assertEqual(len({row['id'] for row in samples[0]}), len(samples[0]))
         for run in runs:
             launch = json.loads((run / "launch.json").read_text())
             args = launch["args"]
@@ -129,7 +129,7 @@ class SampleTrainingScriptTests(unittest.TestCase):
             "cache_dir": str(self.root / "cache"),
         })
         run, = self.runs.iterdir()
-        self.assertEqual(len(json.loads((run / "sample.json").read_text())), 5000)
+        self.assertEqual(len(json.loads((run / "sample.json").read_text())), 256)
         launch = json.loads((run / "launch.json").read_text())
         self.assertEqual(launch["sample"], str(run / "sample.json"))
 
