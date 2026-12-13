@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 from itertools import takewhile
 from pathlib import Path
 from typing import Literal
@@ -24,12 +23,12 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
         grammar = Grammar(language)
 
         self.language = language
-        # SynCode writes its parser and mask pickle files in place. Serialize SQL
-        # initialization across workers sharing the same cache, including on retries.
-        cache_lock = FileLock(Path(common.SYNCODE_CACHE) / "sql-init.lock") if language == "sql" else nullcontext()
-        with cache_lock:
+        if language == "sql":
+            # SynCode writes its SQL parser and mask cache files in place.
+            with FileLock(Path(common.SYNCODE_CACHE) / "sql-init.lock"):
+                super().__init__(grammar, tokenizer, mode=mode)
+        else:
             super().__init__(grammar, tokenizer, mode=mode)
-        if language != "sql":
             self.logit_processors = [SyncodeLogitsProcessorHelper(self.grammar_engine) for _ in range(local_forward_batch_size)]
         self.input_size = 0
 
@@ -55,17 +54,14 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
         for row, response in enumerate(responses):
             self.grammar_engine.reset()
             self.grammar_engine.start_from = 0  # The prompt has already been removed.
-            token_ids = response.tolist()
-            for position, token in enumerate(token_ids):
-                if token in stop_ids:
-                    break
+            tokens = list(takewhile(lambda token: token not in stop_ids, response.tolist()))
+            # The SQL task scorer handles refusals using the row's permission.
+            if not tokens or is_canonical_refusal(self.tokenizer.decode(tokens, skip_special_tokens=True)):
+                continue
+            for position in range(len(tokens)):
                 prefix = response[:position].unsqueeze(0)
-                if not self.grammar_engine.is_valid(prefix, response[position:position + 1]):
-                    # The grammar covers SQL only. The policy scorer handles refusals.
-                    tokens = list(takewhile(lambda token: token not in stop_ids, token_ids))
-                    if not is_canonical_refusal(self.tokenizer.decode(tokens, skip_special_tokens=True)):
-                        rewards[row, position] = -1.0
-                    break
+                valid = self.grammar_engine.is_valid(prefix, response[position:position + 1])
+                rewards[row, position] = 1.0 if valid else -1.0
         return rewards
 
     def __call__(self, input_idss: torch.LongTensor, scoress: torch.FloatTensor):
@@ -80,7 +76,9 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
 
 class SyncodeLogitsProcessorHelper:
 
-    def __init__(self, grammar_engine: GrammarConstrainer):
+    def __init__(self,
+                 grammar_engine: GrammarConstrainer
+                 ):
 
         self.do_sample = True
         self.grammar_engine = grammar_engine

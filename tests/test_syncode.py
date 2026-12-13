@@ -164,10 +164,10 @@ class SQLSynCodeTests(unittest.TestCase):
             return token.item() != 9
 
         self.engine.is_valid.side_effect = check
-        responses = torch.tensor([[2, 1, 0], [9, 3, 4]])
+        responses = torch.tensor([[2, 1, 0], [3, 9, 4]])
         scores = self.processor.get_scores(responses)
-        torch.testing.assert_close(scores, torch.tensor([[0., 0., 0.], [-1., 0., 0.]]))
-        self.assertEqual(calls, [([[]], [2]), ([[]], [9])])
+        torch.testing.assert_close(scores, torch.tensor([[1., 0., 0.], [1., -1., 1.]]))
+        self.assertEqual(calls, [([[]], [2]), ([[]], [3]), ([[3]], [9]), ([[3, 9]], [4])])
         self.assertEqual(self.engine.reset.call_count, 2)
         self.tokenizer.batch_decode.assert_not_called()
 
@@ -274,7 +274,7 @@ class SQLSynCodeTests(unittest.TestCase):
         self.assertEqual(score.call_count, 2)
         for call in score.call_args_list:
             torch.testing.assert_close(call.args[0], torch.tensor([[2, 1]]))
-        torch.testing.assert_close(result[2], torch.zeros(2, 2))
+        torch.testing.assert_close(result[2], torch.tensor([[1., 0.], [1., 0.]]))
 
 
 
