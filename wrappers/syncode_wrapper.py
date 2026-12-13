@@ -60,8 +60,8 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
                 continue
             for position in range(len(tokens)):
                 prefix = response[:position].unsqueeze(0)
-                valid = self.grammar_engine.is_valid(prefix, response[position:position + 1])
-                rewards[row, position] = 1.0 if valid else -1.0
+                if not self.grammar_engine.is_valid(prefix, response[position:position + 1]):
+                    rewards[row, position] = -1.0
         return rewards
 
     def __call__(self, input_idss: torch.LongTensor, scoress: torch.FloatTensor):
