@@ -5,7 +5,7 @@ import io
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import generate
 
@@ -61,6 +61,22 @@ class ModelLoadingTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     generate.main(["Write a function"])
         load.assert_called_once_with(adapter=None, model_name=None)
+
+    def test_generation_log_uses_generated_ids_and_recognizes_eos_at_limit(self):
+        torch = SimpleNamespace(inference_mode=contextlib.nullcontext)
+        input_ids = SimpleNamespace(shape=(1, 4))
+        self.tokenizer.return_value.to.return_value = {"input_ids": input_ids}
+        self.model.generation_config.eos_token_id = [2, 7]
+        self.tokenizer.decode.return_value = "SELECT"
+        for tokens, reason in (([5, 7], "eos"), ([5, 5], "token_limit")):
+            output = MagicMock()
+            output.__getitem__.return_value.tolist.return_value = tokens
+            self.model.generate.return_value = output
+            with patch.dict(sys.modules, {"torch": torch}), contextlib.redirect_stdout(io.StringIO()) as log:
+                text = generate.generate_response(self.model, self.tokenizer, [], 2, log_label="source_index=3")
+            output.__getitem__.assert_called_once_with((0, slice(4, None)))
+            self.assertEqual(text, "SELECT")
+            self.assertIn(f"source_index=3 generated_tokens=2 finish={reason} seconds=", log.getvalue())
 
 
 if __name__ == "__main__":

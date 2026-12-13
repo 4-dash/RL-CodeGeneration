@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from itertools import takewhile
 from pathlib import Path
 from typing import Literal
 
@@ -46,18 +47,24 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
         return rewards
 
     def _sql_scores(self, responses):
+        from rewards.sql_rewards import is_canonical_refusal
+
         responses = responses.cpu()
         rewards = torch.zeros_like(responses, dtype=torch.float32)
+        stop_ids = (self.tokenizer.pad_token_id, self.tokenizer.eos_token_id)
         for row, response in enumerate(responses):
             self.grammar_engine.reset()
             self.grammar_engine.start_from = 0  # The prompt has already been removed.
-            for position, token in enumerate(response.tolist()):
-                if token == self.tokenizer.pad_token_id:
+            token_ids = response.tolist()
+            for position, token in enumerate(token_ids):
+                if token in stop_ids:
                     break
                 prefix = response[:position].unsqueeze(0)
-                valid = self.grammar_engine.is_valid(prefix, response[position:position + 1])
-                rewards[row, position] = 1.0 if valid else -1.0
-                if token == self.tokenizer.eos_token_id:
+                if not self.grammar_engine.is_valid(prefix, response[position:position + 1]):
+                    # The grammar covers SQL only. The policy scorer handles refusals.
+                    tokens = list(takewhile(lambda token: token not in stop_ids, token_ids))
+                    if not is_canonical_refusal(self.tokenizer.decode(tokens, skip_special_tokens=True)):
+                        rewards[row, position] = -1.0
                     break
         return rewards
 

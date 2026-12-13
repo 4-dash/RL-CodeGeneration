@@ -141,7 +141,8 @@ def _generation_worker(gpu, tasks, results, adapter, model_name, max_new_tokens)
         )
         results.put(("ready", gpu, None))
         for index, row in iter(tasks.get, None):
-            response = generate_response(model, tokenizer, build_messages(row), max_new_tokens)
+            response = generate_response(model, tokenizer, build_messages(row), max_new_tokens,
+                                         log_label=f"source_index={index}")
             results.put(("response", index, response))
     except BaseException:
         results.put(("error", gpu, traceback.format_exc()))
@@ -296,7 +297,8 @@ def main(argv=None):
     else:
         model, tokenizer = load_generation_model(adapter=args.adapter, model_name=args.model)
         responses = (
-            (index, generate_response(model, tokenizer, build_messages(row), args.max_new_tokens))
+            (index, generate_response(model, tokenizer, build_messages(row), args.max_new_tokens,
+                                      log_label=f"source_index={index}"))
             for index, row in enumerate(iter_dataset(role_json))
         )
     with closing(responses), predictions.open("w", encoding="utf-8") as handle:

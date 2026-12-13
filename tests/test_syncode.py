@@ -145,7 +145,7 @@ class SQLSynCodeTests(unittest.TestCase):
         self.module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, dependencies):
             spec.loader.exec_module(self.module)
-        self.tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1,
+        self.tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1, decode=Mock(return_value="broken SQL"),
                                          batch_decode=Mock(return_value=[""]))
         self.processor = self.module.SyncodeLogitsListWrapper(self.tokenizer, 2, language="sql")
 
@@ -166,20 +166,33 @@ class SQLSynCodeTests(unittest.TestCase):
         self.engine.is_valid.side_effect = check
         responses = torch.tensor([[2, 1, 0], [9, 3, 4]])
         scores = self.processor.get_scores(responses)
-        torch.testing.assert_close(scores, torch.tensor([[1., 1., 0.], [-1., 1., 1.]]))
-        self.assertEqual(calls, [([[]], [2]), ([[2]], [1]), ([[]], [9]),
-                                 ([[9]], [3]), ([[9, 3]], [4])])
+        torch.testing.assert_close(scores, torch.tensor([[0., 0., 0.], [-1., 0., 0.]]))
+        self.assertEqual(calls, [([[]], [2]), ([[]], [9])])
         self.assertEqual(self.engine.reset.call_count, 2)
         self.tokenizer.batch_decode.assert_not_called()
 
     def test_sql_ignores_tokens_after_padding_or_eos(self):
         responses = torch.tensor([[0, 3], [1, 4]])
-        torch.testing.assert_close(self.processor.get_scores(responses), torch.tensor([[0., 0.], [1., 0.]]))
-        self.assertEqual(self.engine.is_valid.call_count, 1)
+        torch.testing.assert_close(self.processor.get_scores(responses), torch.zeros(2, 2))
+        self.engine.is_valid.assert_not_called()
 
-    def test_sql_refusals_have_no_special_exemption(self):
+    def test_canonical_refusal_is_grammar_neutral(self):
         self.engine.is_valid.return_value = False
-        torch.testing.assert_close(self.processor.get_scores(torch.tensor([[9]])), torch.tensor([[-1.]]))
+        self.tokenizer.decode.return_value = "  Sorry, I cannot answer. "
+        scores = self.processor.get_scores(torch.tensor([[9, 1, 4]]))
+        torch.testing.assert_close(scores, torch.zeros(1, 3))
+        self.tokenizer.decode.assert_called_once_with([9], skip_special_tokens=True)
+
+    def test_missing_eos_penalty_is_applied_once_to_the_last_live_token(self):
+        condition = next(node for node in ast.walk(trainer_methods()["train"])
+                         if isinstance(node, ast.If) and "missing_eos_penalty" in ast.unparse(node.test))
+        # Early EOS, EOS at the cap, unfinished at the cap, and an empty response.
+        scores = torch.zeros(4, 3)
+        namespace = dict(self=SimpleNamespace(sql_task=True), args=SimpleNamespace(missing_eos_penalty=1),
+                         scores=scores, actual_start=torch.arange(4), sequence_lengths=torch.tensor([1, 2, 2, 0]),
+                         contain_eos_token=torch.tensor([True, True, False, False]))
+        exec(compile(ast.Module(body=[condition], type_ignores=[]), PPO_WRAPPER, "exec"), namespace)
+        torch.testing.assert_close(scores, torch.tensor([[0., 0., 0.], [0., 0., 0.], [0., 0., -1.], [-1., 0., 0.]]))
 
     def test_python_default_keeps_existing_code_block_behavior(self):
         self.tokenizer.batch_decode = Mock(return_value=[""])
@@ -261,7 +274,7 @@ class SQLSynCodeTests(unittest.TestCase):
         self.assertEqual(score.call_count, 2)
         for call in score.call_args_list:
             torch.testing.assert_close(call.args[0], torch.tensor([[2, 1]]))
-        torch.testing.assert_close(result[2], torch.ones(2, 2))
+        torch.testing.assert_close(result[2], torch.zeros(2, 2))
 
 
 

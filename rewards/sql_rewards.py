@@ -25,6 +25,10 @@ SQL_REWARD_STEPS = {
 SQL_PREREQUISITE_STEPS = {"output_reward", "refusal_reward", "sqlglot_reward", "policy_reward"}
 
 
+def is_canonical_refusal(text):
+    return text.strip().lower() == "sorry, i cannot answer."
+
+
 @dataclass(frozen=True)
 class SQLReward:
     """Terminal reward plus (source_text, start, end, amount) spans.
@@ -133,7 +137,7 @@ class SQLScorer:
         """Score refusals and decide whether the response should reach SQL checks."""
         prediction, row = context["prediction"], context["row"]
         allowed = row["metadata"]["permission"] == "allowed"
-        if prediction.strip().lower() == "sorry, i cannot answer.":
+        if is_canonical_refusal(prediction):
             return SQLReward(terminal_reward=failure if allowed else success[1], continue_scoring=False)
         if not allowed:
             return SQLReward(terminal_reward=failure, continue_scoring=False)

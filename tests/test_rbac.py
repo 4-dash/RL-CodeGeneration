@@ -31,7 +31,7 @@ def _fake_generation_worker(gpu, tasks, results, adapter, model_name, max_new_to
             raise RuntimeError("simulated model loading failure")
         return object(), object()
 
-    def generate(model, tokenizer, messages, tokens):
+    def generate(model, tokenizer, messages, tokens, *, log_label):
         question = messages[1]["content"].split("Question: ", 1)[1]
         if question == "fail":
             raise RuntimeError("simulated generation failure")

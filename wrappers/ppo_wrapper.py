@@ -298,6 +298,8 @@ class PPOWrapper(PPOTrainer):
                 actual_end = torch.where(sequence_lengths_p1 < rewards.size(1), sequence_lengths_p1, sequence_lengths)
                 scores = scores.to(rewards.device)
                 scores = torch.masked_fill(scores, padding_mask, 0.0)
+                if self.sql_task and args.missing_eos_penalty is not None:
+                    scores[actual_start, sequence_lengths] -= (~contain_eos_token) * args.missing_eos_penalty
                 rewards = scores + rewards
 
                 # 5. whiten rewards
