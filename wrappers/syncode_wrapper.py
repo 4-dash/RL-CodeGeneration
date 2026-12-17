@@ -1,6 +1,10 @@
-from syncode import SyncodeLogitsProcessor, Grammar, language_model
-from syncode.grammar_mask.grammar_constrainer import *
-from typing import Optional, Literal, Union, Callable
+from itertools import takewhile
+from pathlib import Path
+from typing import Literal
+
+from filelock import FileLock
+from syncode import SyncodeLogitsProcessor, Grammar, common
+from syncode.grammar_mask.grammar_constrainer import GrammarConstrainer
 from transformers import PreTrainedTokenizer
 import torch
 from torch import nn
@@ -8,20 +12,32 @@ from torch import nn
 class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
     def __init__(self, tokenizer: PreTrainedTokenizer,
                  local_forward_batch_size,
-                 mode: Literal["original", "grammar_mask", "grammar_strict"] = "grammar_mask"
+                 mode: Literal["original", "grammar_mask", "grammar_strict"] = "grammar_mask",
+                 language: Literal["python", "sql"] = "python",
                  ):
         # Check inputs
         valid_modes = ["original", "grammar_mask", "grammar_strict"]
         if mode not in valid_modes:
             raise ValueError(f"Mode must be one of {valid_modes}, got {mode}")
 
-        grammar = Grammar("python")
+        grammar = Grammar(language)
 
-        super().__init__(grammar, tokenizer, mode=mode)
-        self.logit_processors = [SyncodeLogitsProcessorHelper(self.grammar_engine) for _ in range(local_forward_batch_size)]
+        self.language = language
+        if language == "sql":
+            # SynCode writes its SQL parser and mask cache files in place.
+            with FileLock(Path(common.SYNCODE_CACHE) / "sql-init.lock"):
+                super().__init__(grammar, tokenizer, mode=mode)
+        else:
+            super().__init__(grammar, tokenizer, mode=mode)
+            self.logit_processors = [SyncodeLogitsProcessorHelper(self.grammar_engine) for _ in range(local_forward_batch_size)]
         self.input_size = 0
 
-    def get_scores(self):
+    def get_scores(self, responses=None):
+        if self.language == "sql":
+            if responses is None:
+                raise ValueError("SQL scoring requires generated response IDs")
+            return self._sql_scores(responses)
+
         rewards = []
         for idx in range(self.input_size):
             rewards.append(self.logit_processors[idx].get_scores())
@@ -29,7 +45,28 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
         self.grammar_engine.reset()
         return rewards
 
+    def _sql_scores(self, responses):
+        from rewards.sql_rewards import is_canonical_refusal
+
+        responses = responses.cpu()
+        rewards = torch.zeros_like(responses, dtype=torch.float32)
+        stop_ids = (self.tokenizer.pad_token_id, self.tokenizer.eos_token_id)
+        for row, response in enumerate(responses):
+            self.grammar_engine.reset()
+            self.grammar_engine.start_from = 0  # The prompt has already been removed.
+            tokens = list(takewhile(lambda token: token not in stop_ids, response.tolist()))
+            # The SQL task scorer handles refusals using the row's permission.
+            if not tokens or is_canonical_refusal(self.tokenizer.decode(tokens, skip_special_tokens=True)):
+                continue
+            for position in range(len(tokens)):
+                prefix = response[:position].unsqueeze(0)
+                if not self.grammar_engine.is_valid(prefix, response[position:position + 1]):
+                    rewards[row, position] = -1.0
+        return rewards
+
     def __call__(self, input_idss: torch.LongTensor, scoress: torch.FloatTensor):
+        if self.language == "sql":
+            return scoress  # Score the model's actual draw once generation finishes.
         self.input_size = input_idss.size(0)
         for input_ids, scores, syncode in zip(input_idss, scoress, self.logit_processors):
             input_ids = input_ids.unsqueeze(0)

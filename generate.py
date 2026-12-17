@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+from time import perf_counter
 
 
 # Edit this text to describe the code you want. Multiple lines are supported.
@@ -35,7 +36,7 @@ def load_generation_model(adapter=None, model_name=None, device_map="auto"):
     return model, tokenizer
 
 
-def generate_response(model, tokenizer, messages, max_new_tokens=512):
+def generate_response(model, tokenizer, messages, max_new_tokens=512, *, log_label=None):
     """Generate one greedy completion using the model's chat template."""
     import torch
 
@@ -45,6 +46,7 @@ def generate_response(model, tokenizer, messages, max_new_tokens=512):
     inputs = tokenizer(prompt, return_tensors="pt").to(
         model.get_input_embeddings().weight.device
     )
+    started = perf_counter()
     with torch.inference_mode():
         output = model.generate(
             **inputs,
@@ -53,6 +55,18 @@ def generate_response(model, tokenizer, messages, max_new_tokens=512):
             pad_token_id=tokenizer.eos_token_id,
         )
     completion = output[0, inputs["input_ids"].shape[1]:]
+    if log_label is not None:
+        completion = completion.tolist()
+        elapsed = perf_counter() - started
+        eos = model.generation_config.eos_token_id
+        eos_ids = eos if isinstance(eos, (tuple, list)) else (eos,)
+        if completion and completion[-1] in eos_ids:
+            finish = "eos"
+        elif len(completion) == max_new_tokens:
+            finish = "token_limit"
+        else:
+            finish = "stopped"
+        print(f"{log_label} generated_tokens={len(completion)} finish={finish} seconds={elapsed:.3f}", flush=True)
     return tokenizer.decode(completion, skip_special_tokens=True)
 
 
