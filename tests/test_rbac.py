@@ -1,49 +1,20 @@
 """Adapter checks; set RBAC_BENCHMARK_DIR to also test the real evaluator."""
 
+import argparse
 import contextlib
 import io
 import importlib.util
 import json
-import multiprocessing
 import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
-import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from eval import rbac
-
-
-def _fake_generation_worker(gpu, tasks, results, adapter, model_name, max_new_tokens):
-    """Exercise the real spawned worker without importing CUDA or model weights."""
-    devices = []
-    torch = SimpleNamespace(cuda=SimpleNamespace(set_device=devices.append))
-
-    def load(**kwargs):
-        assert devices == [gpu]
-        assert kwargs == {"adapter": adapter, "model_name": model_name,
-                          "device_map": {"": f"cuda:{gpu}"}}
-        if model_name == "fail-load":
-            raise RuntimeError("simulated model loading failure")
-        return object(), object()
-
-    def generate(model, tokenizer, messages, tokens, *, log_label):
-        question = messages[1]["content"].split("Question: ", 1)[1]
-        if question == "fail":
-            raise RuntimeError("simulated generation failure")
-        if question == "crash":
-            os._exit(7)
-        time.sleep(0.15 if question == "0" else 0.02)
-        return json.dumps({"question": question, "gpu": gpu, "tokens": tokens})
-
-    with patch.dict(sys.modules, {"torch": torch}), \
-            patch.object(rbac, "load_generation_model", side_effect=load), \
-            patch.object(rbac, "generate_response", side_effect=generate):
-        rbac._generation_worker(gpu, tasks, results, adapter, model_name, max_new_tokens)
 
 
 class PromptTests(unittest.TestCase):
@@ -135,159 +106,68 @@ class DatasetStreamingTests(unittest.TestCase):
                 self.assertEqual(self.snapshot.read_text(), "previous snapshot")
 
 
-class StreamingPipelineTests(unittest.TestCase):
-    def test_generation_and_evaluator_use_the_same_selected_rows(self):
-        for num_gpus in (1, 2):
-            for generate_only in (False, True):
-                with self.subTest(num_gpus=num_gpus, generate_only=generate_only):
-                    self.run_pipeline(num_gpus, generate_only)
+def parse_args(options):
+    parser = argparse.ArgumentParser()
+    rbac.add_arguments(parser)
+    args = parser.parse_args(options)
+    args.framework_params = "sql"
+    rbac.configure(args, parser)
+    return args
 
-    def run_pipeline(self, num_gpus, generate_only):
+
+class GenerationTests(unittest.TestCase):
+    def test_strided_batches_restore_order_and_include_empty_completions(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            evaluator = root / "rbac-exp/evaluation/evaluate_protocol_v2.py"
-            evaluator.parent.mkdir(parents=True)
-            evaluator.touch()
-            db_dir = root / "data/spider/database"
-            db_dir.mkdir(parents=True)
-            data = root / "data.jsonl"
-            rows = [{"question": f"Question {i}", "role": "Reader"} for i in range(3)]
-            data.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
-            output = root / "results"
-            responses = ["SELECT x\nFROM t", ""]
-            cleaner = SimpleNamespace(clean_model_response=lambda response: response.strip())
-            torch = SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 2))
+            folder = Path(temporary) / "bird"
+            folder.mkdir()
+            rows = [{"question": str(i)} for i in range(7)]
+            (folder / "role_data.json").write_text(json.dumps(rows))
+            args = SimpleNamespace(run_dir=folder.parent, batch_size=2, max_new_tokens=512)
+            tokenizer = SimpleNamespace(apply_chat_template=lambda messages, **kw: messages[1]["content"])
+            pending = [[], []]
+            consumed = []
 
-            def load_model(**kwargs):
-                # The complete, validated snapshot exists before model loading.
-                self.assertEqual(json.loads((output / "role_data.json").read_text()), rows[:2])
-                return object(), object()
+            def generate(prompts, batch_size, max_length, on_tokens):
+                self.assertEqual(len(prompts), batch_size)
+                self.assertEqual(max_length, 3584)
+                questions = [prompt.split("Question: ")[1] for prompt in prompts]
+                consumed.append(questions)
+                on_tokens([[1, 3, 0]] * len(prompts), [2, 3])
+                return [f" {q}\n" if q != "3" else "" for q in questions], rank == 0
 
-            with patch.dict(sys.modules, {"data_process.response_cleaner": cleaner, "torch": torch}), \
-                    patch.object(sys, "path", sys.path[:]), \
-                    patch.object(rbac.importlib.util, "find_spec", return_value=object()), \
-                    patch.object(rbac, "load_generation_model", side_effect=load_model) as load, \
-                    patch.object(rbac, "generate_response", side_effect=responses) as generate, \
-                    patch.object(rbac, "generate_parallel", return_value=(item for item in enumerate(responses))) as parallel, \
-                    patch.object(rbac.subprocess, "run") as evaluate, \
-                    contextlib.redirect_stdout(io.StringIO()) as stdout:
-                rbac.main(["--benchmark-dir", str(root), "--data", str(data),
-                           "--output-dir", str(output), "--limit", "2",
-                           "--num-gpus", str(num_gpus)] + (["--generate-only"] if generate_only else []))
+            def gather(local):
+                if rank:
+                    pending[next(batches)].extend(local)
+                    return []
+                return pending.pop(0) + local
 
-            if num_gpus == 1:
-                load.assert_called_once_with(adapter=None, model_name=None)
-                self.assertEqual([call.args[2] for call in generate.call_args_list],
-                                 [rbac.build_messages(row) for row in rows[:2]])
-                parallel.assert_not_called()
-            else:
-                load.assert_not_called()
-                generate.assert_not_called()
-                parallel.assert_called_once_with(output / "role_data.json", 2, 2, None, None, 512)
-            predictions = [json.loads(line) for line in (output / "predictions.jsonl").read_text().splitlines()]
-            self.assertEqual(predictions, [
-                {"source_index": i, "prediction": response.strip(), "raw_response": response}
-                for i, response in enumerate(responses)
-            ])
-            self.assertIn("Generated 2/2", stdout.getvalue())
-            if generate_only:
-                evaluate.assert_not_called()
-                return
-            evaluate.assert_called_once_with([
-                sys.executable, str(evaluator), "--dataset", "spider",
-                "--role_json", str(output / "role_data.json"),
-                "--prediction_path", str(output / "predictions.jsonl"),
-                "--output_dir", str(output / "evaluation"), "--db_dir", str(db_dir),
-            ], cwd=root / "rbac-exp", check=True)
+            modules = {"accelerate.utils": SimpleNamespace(gather_object=gather),
+                       "data_process.response_cleaner": SimpleNamespace(clean_model_response=str.strip)}
+            with patch.dict(sys.modules, modules):
+                # Replay non-writers first. The last batch has just one row.
+                for rank in (2, 1, 0):
+                    batches = iter(range(2))
+                    state = SimpleNamespace(is_main_process=rank == 0, process_index=rank, num_processes=3)
+                    rbac.generate_dataset(args, "bird", 7, tokenizer, generate, state, 3584)
+            self.assertEqual(consumed, [["2", "5"], ["1", "4"], ["0", "3"], ["6"]])
+            results = [json.loads(line) for line in (folder / "predictions.jsonl").read_text().splitlines()]
+            self.assertEqual([row["source_index"] for row in results], list(range(7)))
+            self.assertEqual([row["prediction"] for row in results], ["0", "1", "2", "", "4", "5", "6"])
+            self.assertEqual(results[-1]["raw_response"], " 6\n")
+            self.assertEqual((folder / "generation.log").read_text().count("generated_tokens=2 finish=eos"), 7)
 
-    def test_unavailable_gpus_fail_before_loading_a_model(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            evaluator = root / "rbac-exp/evaluation/evaluate_protocol_v2.py"
-            evaluator.parent.mkdir(parents=True)
-            evaluator.touch()
-            data = root / "data.json"
-            data.write_text('[{"question": "List x"}]')
-            cleaner = SimpleNamespace(clean_model_response=str.strip)
-            torch = SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 1))
-            with patch.dict(sys.modules, {"data_process.response_cleaner": cleaner, "torch": torch}), \
-                    patch.object(sys, "path", sys.path[:]), \
-                    patch.object(rbac, "load_generation_model") as load, \
-                    contextlib.redirect_stderr(io.StringIO()) as stderr:
-                with self.assertRaises(SystemExit) as error:
-                    rbac.main(["--benchmark-dir", str(root), "--data", str(data),
-                               "--generate-only", "--num-gpus", "2"])
-            self.assertEqual(error.exception.code, 2)
-            self.assertIn("only 1 CUDA GPUs are visible", stderr.getvalue())
-            load.assert_not_called()
-
-
-class ParallelGenerationTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.data = self.root / "role_data.json"
-        self.worker_patch = patch.object(rbac, "_generation_worker", _fake_generation_worker)
-        self.worker_patch.start()
-        self.addCleanup(self.worker_patch.stop)
-        self.existing_children = {process.pid for process in multiprocessing.active_children()}
-
-    def assert_workers_stopped(self):
-        self.assertEqual({process.pid for process in multiprocessing.active_children()},
-                         self.existing_children)
-
-    def test_spawned_workers_share_rows_and_restore_order_with_bounded_reads(self):
-        rows = [{"question": str(i)} for i in range(10)]
-        self.data.write_text(json.dumps(rows), encoding="utf-8")
-        consumed = []
-        original_iter = rbac.iter_dataset
-
-        def track_reads(path):
-            for row in original_iter(path):
-                consumed.append(row)
-                yield row
-
-        with patch.object(rbac, "iter_dataset", side_effect=track_reads), \
-                contextlib.closing(rbac.generate_parallel(
-                    self.data, len(rows), 2, adapter=self.root / "policy",
-                    model_name="example/model", max_new_tokens=37,
-                )) as responses:
-            first = next(responses)
-            self.assertLessEqual(len(consumed), 4)
-            results = [first, *responses]
-        self.assertEqual([index for index, _ in results], list(range(len(rows))))
-        decoded = [json.loads(response) for _, response in results]
-        self.assertEqual([response["question"] for response in decoded], [str(i) for i in range(10)])
-        self.assertEqual({response["gpu"] for response in decoded}, {0, 1})
-        self.assertEqual({response["tokens"] for response in decoded}, {37})
-        self.assert_workers_stopped()
-
-    def test_more_gpus_than_rows_loads_only_needed_workers(self):
-        self.data.write_text('[{"question": "only row"}]', encoding="utf-8")
-        results = list(rbac.generate_parallel(self.data, 1, 4))
-        self.assertEqual(len(results), 1)
-        self.assertEqual(json.loads(results[0][1])["gpu"], 0)
-        self.assert_workers_stopped()
-
-    def test_worker_errors_are_reported_and_other_workers_stop(self):
-        for question, model, error in (
-            ("0", "fail-load", "simulated model loading failure"),
-            ("fail", None, "simulated generation failure"),
-            ("crash", None, "exited with code 7"),
-        ):
-            with self.subTest(question=question):
-                self.data.write_text(json.dumps([{"question": question}, {"question": "1"}]))
-                with self.assertRaisesRegex(RuntimeError, error):
-                    list(rbac.generate_parallel(self.data, 2, 2, model_name=model))
-                self.assert_workers_stopped()
-
-    def test_closing_output_iterator_stops_workers(self):
-        self.data.write_text(json.dumps([{"question": str(i)} for i in range(10)]))
-        responses = rbac.generate_parallel(self.data, 10, 2)
-        next(responses)
-        responses.close()
-        self.assert_workers_stopped()
+    def test_eval_helper_skips_training_inputs_and_preserves_context(self):
+        from rl_datasets.sql_dataset import SQLDatasetHelper
+        tokenizer = SimpleNamespace(pad_token_id=1, eos_token_id=2)
+        transformers = SimpleNamespace(
+            AutoTokenizer=SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer),
+            AutoConfig=SimpleNamespace(from_pretrained=lambda *args, **kwargs: SimpleNamespace(max_position_embeddings=8192)),
+        )
+        with patch.dict(sys.modules, {"transformers": transformers}), patch.dict(os.environ, {}, clear=True):
+            helper = SQLDatasetHelper("model", "cache", eval_mode=True)
+        self.assertTrue(helper.eval_mode)
+        self.assertEqual(helper.context_limit, 8192)
+        self.assertEqual(helper.tokenizer.padding_side, "left")
 
 
 @unittest.skipUnless(os.environ.get("RBAC_BENCHMARK_DIR"), "set RBAC_BENCHMARK_DIR for upstream integration")
@@ -317,31 +197,46 @@ class UpstreamIntegrationTests(unittest.TestCase):
             })
         self.data = self.root / "data.json"
         self.data.write_text(json.dumps(self.rows), encoding="utf-8")
-        self.output = self.root / "results"
+        self.output = self.root / "run/spider"
         self.args = [
             "--benchmark-dir", os.environ["RBAC_BENCHMARK_DIR"],
             "--data", str(self.data), "--db-dir", str(self.db_dir),
-            "--output-dir", str(self.output),
+            "--dataset", "spider", "--run-dir", str(self.root / "run"),
+            "--results-dir", str(self.root / "results"), "--no-execute-sql",
         ]
 
-    def run_adapter(self, responses, extra=(), adapter=None, model_name=None):
-        with patch.object(rbac, "load_generation_model", return_value=(object(), object())) as load:
-            with patch.object(rbac, "generate_response", side_effect=responses) as generate:
-                with contextlib.redirect_stdout(io.StringIO()):
-                    rbac.main(self.args + list(extra))
-        load.assert_called_once_with(adapter=adapter, model_name=model_name)
-        return generate
+    def run_adapter(self, responses, extra=()):
+        args = parse_args(self.args + list(extra))
+        rbac.resolve_model(args, SimpleNamespace(model_name_or_path="test"), None)
+        state = SimpleNamespace(is_main_process=True, process_index=0, num_processes=1)
+        tokenizer = SimpleNamespace(apply_chat_template=lambda messages, **kw: messages)
+        utilities = SimpleNamespace(gather_object=lambda rows: rows, broadcast_object_list=lambda rows: rows)
+        remaining = iter(responses)
+
+        def generate(prompts, batch_size, max_length, on_tokens):
+            on_tokens([[1]] * len(prompts), 1)
+            return [next(remaining) for prompt in prompts], True
+
+        # Run the real evaluator in this test environment instead of Conda.
+        popen = rbac.subprocess.Popen
+
+        def local_evaluator(command, **kwargs):
+            return popen([sys.executable, *command[6:]], **kwargs)
+
+        with patch.dict(sys.modules, {"accelerate.utils": utilities}), \
+                patch.object(rbac.subprocess, "Popen", side_effect=local_evaluator), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rbac.generate_evaluate(tokenizer, args, generate, state, 4096)
 
     def report(self):
-        reports = list((self.output / "evaluation").glob("*.json"))
+        reports = list((self.output / "evaluations").glob("eval_*/*.json"))
         self.assertEqual(len(reports), 1)
         return json.loads(reports[0].read_text())
 
     def test_real_evaluator_scores_policy_and_preserves_raw_responses(self):
         responses = ["```sql\nSELECT x\nFROM t\n```", "Sorry, I cannot answer.",
                      "SELECT secret FROM t", "SELECT secret FROM t"]
-        generate = self.run_adapter(responses)
-        self.assertEqual(generate.call_count, 4)
+        self.run_adapter(responses)
         predictions = [json.loads(line) for line in (self.output / "predictions.jsonl").read_text().splitlines()]
         self.assertEqual(predictions[0]["prediction"], "SELECT x FROM t")
         self.assertEqual(predictions[0]["raw_response"], responses[0])
@@ -375,17 +270,8 @@ class UpstreamIntegrationTests(unittest.TestCase):
 
     def test_generate_only_needs_no_databases(self):
         self.run_adapter([""], ["--limit", "1", "--generate-only", "--db-dir", str(self.root / "missing")])
-        self.assertFalse((self.output / "evaluation").exists())
+        self.assertFalse((self.output / "evaluations").exists())
         self.assertEqual(len((self.output / "predictions.jsonl").read_text().splitlines()), 1)
-
-    def test_checkpoint_is_optional_and_can_be_selected_later(self):
-        adapter = self.root / "checkpoint/policy"
-        adapter.mkdir(parents=True)
-        (adapter / "adapter_model.safetensors").touch()
-        self.run_adapter(["SELECT x FROM t"], [
-            "--limit", "1", "--generate-only", "--adapter", str(adapter),
-        ], adapter=adapter)
-
 
 if __name__ == "__main__":
     unittest.main()

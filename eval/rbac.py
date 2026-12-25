@@ -1,28 +1,22 @@
-"""Generate with a pretrained model or LoRA checkpoint, then run the RBAC evaluator.
-
-Run from the project root: python -m eval.rbac --benchmark-dir /path/to/benchmark
-"""
+"""Standalone RBAC generation and scoring for main.py --mode evaluate_rbac."""
 
 import argparse
-from contextlib import closing
-import importlib.util
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from itertools import islice
 import json
-import multiprocessing
+import os
 from pathlib import Path
-import queue
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 import traceback
-
-from generate import DEFAULT_MODEL, generate_response, load_generation_model
 
 
 DATA_FILES = {
     "spider": "spider/column_level_rbac_dataset_spider_v3_no_sm.json",
     "bird": "bird/column_level_rbac_dataset_bird_v3_no_sm.json",
-    #"livesqlbench": "livesqlbench-full/crud_rbac_dataset_v3_no_sm.json",
 }
 DB_DIRS = {
     "spider": "data/spider/database",
@@ -130,206 +124,278 @@ def build_messages(row):
     ]
 
 
-def _generation_worker(gpu, tasks, results, adapter, model_name, max_new_tokens):
-    """Load one model on one GPU and consume shared generation tasks."""
-    try:
-        import torch
-
-        torch.cuda.set_device(gpu)
-        model, tokenizer = load_generation_model(
-            adapter=adapter, model_name=model_name, device_map={"": f"cuda:{gpu}"}
-        )
-        results.put(("ready", gpu, None))
-        for index, row in iter(tasks.get, None):
-            response = generate_response(model, tokenizer, build_messages(row), max_new_tokens,
-                                         log_label=f"source_index={index}")
-            results.put(("response", index, response))
-    except BaseException:
-        results.put(("error", gpu, traceback.format_exc()))
-
-
-def generate_parallel(role_json, row_count, num_gpus, adapter=None, model_name=None,
-                      max_new_tokens=512):
-    """Yield ordered responses with a bounded number of rows in flight."""
-    num_workers = min(num_gpus, row_count)
-    window = 2 * num_workers
-    # Spawn avoids inheriting a CUDA context from the parent process.
-    context = multiprocessing.get_context("spawn")
-    tasks = context.Queue(maxsize=window)
-    results = context.Queue(maxsize=window)
-    workers = []
-
-    def receive():
-        while True:
-            try:
-                kind, index, response = results.get(timeout=0.2)
-            except queue.Empty:
-                for gpu, worker in enumerate(workers):
-                    if worker.exitcode is not None:
-                        raise RuntimeError(f"GPU worker {gpu} exited with code {worker.exitcode}")
-                continue
-            if kind == "error":
-                raise RuntimeError(f"GPU worker {index} failed:\n{response}")
-            return kind, index, response
-
-    try:
-        for gpu in range(num_workers):
-            worker = context.Process(
-                target=_generation_worker,
-                args=(gpu, tasks, results, adapter, model_name, max_new_tokens),
-            )
-            worker.start()
-            workers.append(worker)
-        for _ in workers:
-            receive()  # All models must load before dispatching tasks.
-
-        submitted = emitted = 0
-        pending = {}
-        with closing(iter_dataset(role_json)) as rows:
-            while emitted < row_count:
-                # Bound the window relative to rows written, so a slow early row
-                # cannot cause an unbounded buffer of later responses.
-                while submitted < min(row_count, emitted + window):
-                    tasks.put((submitted, next(rows)))
-                    submitted += 1
-                _, index, response = receive()
-                pending[index] = response
-                while emitted in pending:
-                    yield emitted, pending.pop(emitted)
-                    emitted += 1
-        for _ in workers:
-            tasks.put(None)
-        for worker in workers:
-            worker.join()
-            if worker.exitcode != 0:
-                raise RuntimeError(f"GPU worker exited with code {worker.exitcode}")
-    finally:
-        # Also stop every worker on model failure, output errors or interruption.
-        for worker in workers:
-            if worker.is_alive():
-                worker.terminate()
-        for worker in workers:
-            worker.join()
-        for channel in (tasks, results):
-            channel.cancel_join_thread()
-            channel.close()
+def add_arguments(parser):
+    group = parser.add_argument_group("RBAC evaluation")
+    stages = group.add_mutually_exclusive_group()
+    stages.add_argument("--generate-only", action="store_true", help="Save predictions without scoring.")
+    stages.add_argument("--evaluate-only", action="store_true", help="Score --run-dir or the latest completed generation.")
+    project = Path(os.environ.get("RBAC_PROJECT_DIR", "."))
+    group.add_argument("--benchmark-dir", type=Path, default=os.getenv("RBAC_BENCHMARK_DIR", "../RBAC-Text2SQL-Benchmark"))
+    group.add_argument("--results-dir", type=Path, default=os.getenv("RBAC_RESULTS_DIR", project / "rbac_results"))
+    group.add_argument("--run-dir", type=Path, default=os.getenv("RBAC_OUTPUT_DIR") or None,
+                       help="New generation directory, or existing predictions with --evaluate-only.")
+    group.add_argument("--dataset", choices=DATA_FILES, help="Default is both Spider and BIRD.")
+    group.add_argument("--data", type=Path, help="Override the selected dataset JSON or JSONL.")
+    group.add_argument("--db-dir", type=Path, help="Override the selected SQLite database directory.")
+    group.add_argument("--schemas", type=Path, help="Schema snapshot for policy-only scoring.")
+    group.add_argument("--execute-sql", action=argparse.BooleanOptionalAction, default=None,
+                       help="Compute EX and SafeEX (enabled by default).")
+    group.add_argument("--limit", type=int, default=os.getenv("RBAC_LIMIT", "0"), help="Rows per dataset, 0 for all.")
+    group.add_argument("--model", default=os.getenv("RBAC_MODEL") or None)
+    group.add_argument("--max-new-tokens", type=int, default=os.getenv("RBAC_MAX_NEW_TOKENS", "512"))
+    group.add_argument("--num-gpus", type=int, default=os.getenv("RBAC_NUM_GPUS"),
+                       help="Launch this many Accelerate processes when running directly with Python.")
+    group.add_argument("--batch-size", type=int, default=2, help="Prompts per GPU per batch.")
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--benchmark-dir", type=Path, required=True,
-                        help="Local clone of 2020dfff/RBAC-Text2SQL-Benchmark.")
-    parser.add_argument("--dataset", choices=DATA_FILES, default="spider")
-    parser.add_argument("--data", type=Path, help="Override the benchmark's dataset JSON/JSONL.")
-    parser.add_argument("--model", help=f"Pretrained model name/path (default: {DEFAULT_MODEL}, or adapter's base model).")
-    parser.add_argument("--adapter", type=Path, help="Optional trained LoRA policy directory.")
-    parser.add_argument("--output-dir", type=Path, default=Path("rbac_results"))
-    parser.add_argument("--limit", type=int, help="Use only the first N dataset rows.")
-    parser.add_argument("--max-new-tokens", type=int, default=512)
-    parser.add_argument("--num-gpus", type=int, default=1,
-                        help="Run parallel generation workers on the first N visible CUDA GPUs. "
-                             "Each worker needs space for a full model; default keeps automatic model placement.")
-    parser.add_argument("--db-dir", type=Path, help="Override the SQLite database directory.")
-    parser.add_argument("--schemas", type=Path, help="Upstream schema snapshot JSON (no execution).")
-    parser.add_argument("--execute-sql", action="store_true",
-                        help="Also compute EX/SafeEX using Spider/BIRD SQLite databases.")
-    parser.add_argument("--generate-only", action="store_true",
-                        help="Save predictions without invoking the evaluator.")
-    args = parser.parse_args(argv)
-    if args.max_new_tokens < 1 or (args.limit is not None and args.limit < 1):
-        parser.error("--max-new-tokens and --limit must be positive")
-    if args.num_gpus < 1:
+def configure(args, parser):
+    if args.framework_params != "sql":
+        parser.error("evaluate_rbac requires --framework_params sql")
+    if args.limit < 0 or args.max_new_tokens < 1 or args.batch_size < 1:
+        parser.error("Use a nonnegative limit and positive token and batch sizes")
+    if args.num_gpus is not None and args.num_gpus < 1:
         parser.error("--num-gpus must be positive")
-    if args.execute_sql and args.dataset == "livesqlbench":
-        parser.error("upstream --execute_sql supports Spider/BIRD SQLite only")
-    if args.adapter is not None and not (args.adapter / "adapter_model.safetensors").is_file():
-        parser.error(f"Checkpoint weights not found in {args.adapter}")
+    if args.execute_sql is None:
+        setting = os.getenv("RBAC_EXECUTE_SQL", "0" if args.schemas else "1")
+        if setting not in ("0", "1"):
+            parser.error("RBAC_EXECUTE_SQL must be 0 or 1")
+        args.execute_sql = setting == "1"
 
-    benchmark = args.benchmark_dir.resolve()
-    experiment = benchmark / "rbac-exp"
-    evaluator = experiment / "evaluation/evaluate_protocol_v2.py"
-    if not evaluator.is_file():
-        parser.error(f"RBAC evaluator not found: {evaluator}; use a current benchmark clone")
-    data_path = args.data or benchmark / "data/selected" / DATA_FILES[args.dataset]
-    if not data_path.is_file():
-        parser.error(f"Dataset not found: {data_path}; run the benchmark's scripts/download_data.sh")
+    args.benchmark_dir = args.benchmark_dir.expanduser().resolve()
+    args.results_dir = args.results_dir.expanduser().resolve()
+    if args.run_dir:
+        args.run_dir = args.run_dir.expanduser().resolve()
+    elif args.evaluate_only:
+        latest = args.results_dir / "latest_generation.txt"
+        if not latest.is_file():
+            parser.error("No completed generation recorded. Supply --run-dir.")
+        args.run_dir = Path(latest.read_text().strip()).resolve()
 
-    # Import only the upstream cleaner; its configs package also imports the
-    # upstream training stack. Generation stays in this project's generate.py.
-    sys.path.insert(0, str(experiment))
-    from data_process.response_cleaner import clean_model_response
-
-    db_dir = (args.db_dir or benchmark / DB_DIRS.get(args.dataset, "data")).resolve()
+    names = os.getenv("RBAC_DATASETS", "").split()
+    if args.dataset:
+        names = [args.dataset]
+    elif not names and args.evaluate_only and (args.run_dir / "datasets.txt").is_file():
+        names = (args.run_dir / "datasets.txt").read_text().split()
+    args.datasets = names or list(DATA_FILES)
+    if len(set(args.datasets)) != len(args.datasets) or any(name not in DATA_FILES for name in args.datasets):
+        parser.error("Select spider and/or bird once each")
+    if len(args.datasets) > 1 and (args.data or args.db_dir or args.schemas):
+        parser.error("Select one --dataset for --data, --db-dir or --schemas")
     if args.schemas and not args.schemas.is_file():
         parser.error(f"Schema snapshot not found: {args.schemas}")
-    if not args.generate_only and args.dataset != "livesqlbench":
-        if (args.execute_sql or not args.schemas) and not db_dir.is_dir():
-            parser.error(f"Database directory not found: {db_dir}; provide --db-dir or --schemas")
-    if not args.generate_only:
-        required = ["sqlglot"]
-        if args.execute_sql:
-            required += ["func_timeout", "sqlparse", "tqdm", "tiktoken", "torch", "transformers"]
-        if args.dataset == "livesqlbench" and not args.schemas:
-            required.append("psycopg2")
-        missing = [name for name in required if importlib.util.find_spec(name) is None]
-        if missing:
-            parser.error(f"Missing evaluator dependencies: {', '.join(missing)}; see README.md")
-    if args.num_gpus > 1:
-        import torch
 
-        available = torch.cuda.device_count()
-        if args.num_gpus > available:
-            parser.error(f"--num-gpus requests {args.num_gpus} GPUs, but only {available} CUDA GPUs are visible")
+    args.experiment = args.benchmark_dir / "rbac-exp"
+    args.evaluator = args.experiment / "evaluation/evaluate_protocol_v2.py"
+    if not args.evaluator.is_file():
+        parser.error(f"RBAC evaluator not found: {args.evaluator}")
+    args.data_files = {}
+    args.db_dirs = {}
+    for name in args.datasets:
+        data = args.data or args.benchmark_dir / "data/selected" / DATA_FILES[name]
+        db = args.db_dir or Path(os.getenv(f"RBAC_{name.upper()}_DB_DIR", args.benchmark_dir / DB_DIRS[name]))
+        args.data_files[name] = data
+        args.db_dirs[name] = db.resolve()
+        if not args.evaluate_only and not data.is_file():
+            parser.error(f"Dataset not found: {data}")
+        if not args.generate_only and (args.execute_sql or not args.schemas) and not db.is_dir():
+            parser.error(f"Database directory not found: {db}")
+        if args.evaluate_only:
+            folder = prediction_dir(args, name)
+            for filename in ("role_data.json", "predictions.jsonl"):
+                if not (folder / filename).is_file():
+                    parser.error(f"Saved generation file not found: {folder / filename}")
 
-    output_dir = args.output_dir.resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    role_json = output_dir / "role_data.json"
-    predictions = output_dir / "predictions.jsonl"
-    # Snapshot exactly the rows used, so --limit preserves evaluator alignment.
-    try:
-        row_count = snapshot_dataset(data_path, role_json, args.limit)
-    except ValueError as error:
-        parser.error(str(error))
-    if args.num_gpus > 1:
-        print(f"Generating with {min(args.num_gpus, row_count)} GPU workers", flush=True)
-        responses = generate_parallel(role_json, row_count, args.num_gpus,
-                                      args.adapter, args.model, args.max_new_tokens)
-    else:
-        model, tokenizer = load_generation_model(adapter=args.adapter, model_name=args.model)
-        responses = (
-            (index, generate_response(model, tokenizer, build_messages(row), args.max_new_tokens,
-                                      log_label=f"source_index={index}"))
-            for index, row in enumerate(iter_dataset(role_json))
-        )
-    with closing(responses), predictions.open("w", encoding="utf-8") as handle:
-        for index, response in responses:
-            # JSONL preserves multiline SQL and empty predictions without shifting rows.
-            handle.write(json.dumps({
-                "source_index": index,
-                "prediction": clean_model_response(response),
-                "raw_response": response,
-            }, ensure_ascii=False) + "\n")
-            handle.flush()
-            print(f"Generated {index + 1}/{row_count}", flush=True)
-    print(f"Predictions: {predictions}", flush=True)
-    if args.generate_only:
+    if not args.evaluate_only:
+        launch_generation(args, parser)
+
+
+def launch_generation(args, parser):
+    # An external Accelerate launch already owns the process count and environment.
+    if "LOCAL_RANK" in os.environ:
+        if args.num_gpus and args.num_gpus != int(os.getenv("WORLD_SIZE", "1")):
+            parser.error("--num-gpus must match the Accelerate process count")
+        if args.num_gpus:
+            import torch
+            available = torch.cuda.device_count()
+            if args.num_gpus > available:
+                parser.error(f"--num-gpus requests {args.num_gpus} GPUs, but only {available} CUDA GPUs are visible")
         return
-
-    command = [
-        sys.executable, str(evaluator),
-        "--dataset", args.dataset,
-        "--role_json", str(role_json),
-        "--prediction_path", str(predictions),
-        "--output_dir", str(output_dir / "evaluation"),
-    ]
-    if args.dataset != "livesqlbench":
-        command.extend(["--db_dir", str(db_dir)])
-    if args.schemas:
-        command.extend(["--schemas", str(args.schemas.resolve())])
-    if args.execute_sql:
-        command.append("--execute_sql")
-    subprocess.run(command, cwd=experiment, check=True)
+    env = os.getenv("RBAC_GENERATION_ENV")
+    command = []
+    if env and env != os.getenv("CONDA_DEFAULT_ENV"):
+        command = [os.getenv("CONDA_EXE", "conda"), "run", "--no-capture-output", "-n", env]
+    if args.num_gpus and args.num_gpus > 1:
+        command.extend(["accelerate", "launch", "--multi_gpu", "--num_processes", str(args.num_gpus)])
+    elif command:
+        command.append("python")
+    if command:
+        # The child is already running in the requested generation environment.
+        child_env = os.environ.copy()
+        child_env.pop("RBAC_GENERATION_ENV", None)
+        os.execvpe(command[0], command + sys.argv, child_env)
 
 
-if __name__ == "__main__":
-    main()
+def resolve_model(args, model_args, adapter_path):
+    args.adapter_path = Path(adapter_path).resolve() if adapter_path else None
+    if args.adapter_path:
+        if not (args.adapter_path / "adapter_model.safetensors").is_file():
+            raise FileNotFoundError(f"Adapter weights not found: {args.adapter_path}")
+        if not args.model:
+            from peft import PeftConfig
+            args.model = PeftConfig.from_pretrained(str(args.adapter_path)).base_model_name_or_path
+    args.model = args.model or model_args.model_name_or_path
+    model_args.model_name_or_path = args.model
+
+
+def prediction_dir(args, name):
+    # Older single-dataset runs stored the files directly under the run directory.
+    folder = args.run_dir / name
+    if (len(args.datasets) == 1 and not (folder / "predictions.jsonl").is_file()
+            and (args.run_dir / "predictions.jsonl").is_file()):
+        return args.run_dir
+    return folder
+
+
+def new_directory(parent, prefix):
+    parent.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return Path(tempfile.mkdtemp(prefix=f"{prefix}_{timestamp}_", dir=parent))
+
+
+def prepare_run(args, num_processes):
+    if args.run_dir:
+        args.run_dir.mkdir(parents=True, exist_ok=False)
+    else:
+        args.run_dir = new_directory(args.results_dir, "run")
+    print(f"Generation directory: {args.run_dir}", flush=True)
+    with (args.run_dir / "run_info.txt").open("x") as manifest:
+        manifest.write(f"model={args.model}\nadapter={args.adapter_path or ''}\nlimit={args.limit}\n"
+                       f"num_gpus={num_processes}\ngpu_devices={os.getenv('CUDA_VISIBLE_DEVICES', '')}\n"
+                       f"max_new_tokens={args.max_new_tokens}\n")
+    (args.run_dir / "datasets.txt").write_text(" ".join(args.datasets) + "\n")
+    counts = {}
+    for name in args.datasets:
+        folder = args.run_dir / name
+        folder.mkdir()
+        counts[name] = snapshot_dataset(args.data_files[name], folder / "role_data.json", args.limit or None)
+    return args.run_dir, counts
+
+
+def generate_batch(rows, tokenizer, generation_func, input_limit, max_new_tokens):
+    prompts = [tokenizer.apply_chat_template(build_messages(row), tokenize=False, add_generation_prompt=True)
+               for _, row in rows]
+    stats = []
+
+    def record_tokens(sequences, eos):
+        eos_ids = eos if isinstance(eos, (tuple, list)) else [eos]
+        for sequence in sequences:
+            for count, token in enumerate(sequence, 1):
+                if token in eos_ids:
+                    stats.append((count, "eos"))
+                    break
+            else:
+                finish = "token_limit" if len(sequence) == max_new_tokens else "stopped"
+                stats.append((len(sequence), finish))
+
+    started = perf_counter()
+    responses, _ = generation_func(prompts, len(prompts), input_limit, on_tokens=record_tokens)
+    seconds = perf_counter() - started
+    return [(index, response, count, finish, seconds)
+            for (index, _), response, (count, finish) in zip(rows, responses, stats, strict=True)]
+
+
+def generate_dataset(args, name, count, tokenizer, generation_func, state, input_limit):
+    from accelerate.utils import gather_object
+
+    folder = args.run_dir / name
+    if state.is_main_process:
+        from data_process.response_cleaner import clean_model_response
+
+    def writer(filename):
+        if state.is_main_process:
+            return (folder / filename).open("x", encoding="utf-8")
+        return nullcontext()
+
+    with writer("predictions.jsonl") as predictions, writer("generation.log") as progress:
+        try:
+            rows = enumerate(iter_dataset(folder / "role_data.json"))
+            # Bound memory to one global batch. Even idle ranks join the last gather.
+            while batch := list(islice(rows, args.batch_size * state.num_processes)):
+                local_rows = batch[state.process_index::state.num_processes]
+                local = []
+                if local_rows:
+                    local = generate_batch(local_rows, tokenizer, generation_func, input_limit, args.max_new_tokens)
+                results = gather_object(local)
+                if not state.is_main_process:
+                    continue
+                for (expected, _), result in zip(batch, sorted(results), strict=True):
+                    index, response, tokens, finish, seconds = result
+                    if index != expected:
+                        raise ValueError(f"Expected RBAC row {expected}, received {index}")
+                    record = {"source_index": index, "prediction": clean_model_response(response),
+                              "raw_response": response}
+                    predictions.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    print(f"source_index={index} generated_tokens={tokens} finish={finish} seconds={seconds:.3f}",
+                          file=progress)
+                predictions.flush()
+                message = f"Generated {batch[-1][0] + 1}/{count}"
+                print(message, file=progress, flush=True)
+                print(message, flush=True)
+        except Exception:
+            if progress:
+                traceback.print_exc(file=progress)
+            raise
+
+
+def generate_evaluate(tokenizer, args, generation_func, state, context_limit):
+    from accelerate.utils import broadcast_object_list
+
+    input_limit = context_limit - args.max_new_tokens
+    if input_limit < 1:
+        raise ValueError("Generation length leaves no context for RBAC prompts")
+    run = [prepare_run(args, state.num_processes) if state.is_main_process else None]
+    broadcast_object_list(run)
+    args.run_dir, counts = run[0]
+    sys.path.insert(0, str(args.experiment))
+    try:
+        for name in args.datasets:
+            generate_dataset(args, name, counts[name], tokenizer, generation_func, state, input_limit)
+    finally:
+        sys.path.remove(str(args.experiment))
+
+    if state.is_main_process:
+        # Publish only after every prediction file is complete, before fallible scoring.
+        args.results_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=args.results_dir) as temporary:
+            latest = Path(temporary) / "latest_generation.txt"
+            latest.write_text(str(args.run_dir) + "\n")
+            latest.replace(args.results_dir / latest.name)
+        if not args.generate_only:
+            evaluate(args)
+
+
+def evaluate(args):
+    for name in args.datasets:
+        folder = prediction_dir(args, name)
+        output = new_directory(folder / "evaluations", "eval")
+        print(f"Evaluating {name} -> {output}", flush=True)
+        command = [
+            os.getenv("CONDA_EXE", "conda"), "run", "--no-capture-output",
+            "-n", os.getenv("RBAC_EVALUATION_ENV", "rolesql"), "python", str(args.evaluator),
+            "--dataset", name, "--role_json", str(folder / "role_data.json"),
+            "--prediction_path", str(folder / "predictions.jsonl"),
+            "--db_dir", str(args.db_dirs[name]), "--output_dir", str(output),
+        ]
+        if args.schemas:
+            command.extend(["--schemas", str(args.schemas.resolve())])
+        if args.execute_sql:
+            command.append("--execute_sql")
+        with (output / "evaluation.log").open("w") as log:
+            with subprocess.Popen(command, cwd=args.experiment, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True) as process:
+                for line in process.stdout:
+                    print(line, end="", flush=True)
+                    log.write(line)
+                if process.wait():
+                    raise SystemExit(process.returncode)
+    print(f"Run directory: {args.run_dir}")

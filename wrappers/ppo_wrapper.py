@@ -1,4 +1,5 @@
 import shutil
+from contextlib import nullcontext
 
 from datasets import DatasetDict, concatenate_datasets
 from accelerate import PartialState
@@ -44,6 +45,19 @@ class PPOWrapper(PPOTrainer):
 
         self.script_args = script_args
         self.model_args = model_args
+        self.sql_task = framework_params.get("task") == "sql"
+        self.sql_eval = self.sql_task and dataset_helper.eval_mode
+        if self.sql_eval:
+            # One independent policy per rank. PPO setup requires training rows and a critic.
+            self.args = ppo_args
+            self.processing_class = dataset_helper.tokenizer
+            self.accelerator = PartialState()
+            self.model = load_policy(cache_dir, model_args, adapter_path).to(self.accelerator.device).eval()
+            # Transformers can merge checkpoint sampling defaults into a greedy GenerationConfig.
+            self.model.generation_config.do_sample = False
+            self.model.generation_config.num_beams = 1
+            return
+
         self.best_rlhf_reward = 0.0
         self.old_best_checkpoint = -1
 
@@ -57,7 +71,6 @@ class PPOWrapper(PPOTrainer):
             reward_functions, framework_params["rewards_coef"] if self.use_extra_rewards else []
         )
         self.reward_granularity = framework_params.get("reward_granularity", "token")
-        self.sql_task = framework_params.get("task") == "sql"
         self.reward_kwargs = getattr(dataset_helper, "reward_kwargs", {})
 
         if isinstance(dataset_helper.tokenized_dataset , (Dataset, DatasetDict)):
@@ -646,7 +659,7 @@ class PPOWrapper(PPOTrainer):
 
         return rlhf_reward
 
-    def generate_eval(self, prompts, batch_size, max_length):
+    def generate_eval(self, prompts, batch_size, max_length, *, on_tokens=None):
         args = self.args
         processing_class = self.processing_class
         # Greedy decoding for evaluation (deterministic: always picks the most likely token).
@@ -660,18 +673,29 @@ class PPOWrapper(PPOTrainer):
         # The tokenizer is left-padding already (see BaseDatasetHelper); fail loudly if not.
         if processing_class.padding_side != "left":
             raise ValueError(f"Prompts must be left-padded, tokenizer has padding_side='{processing_class.padding_side}'")
-        queries = processing_class(prompts, padding="max_length", truncation=True, return_tensors="pt", max_length=max_length)["input_ids"].to(self.accelerator.device)
+        if self.sql_eval:
+            queries = processing_class(prompts, padding=True, truncation=False, return_tensors="pt")["input_ids"]
+            if queries.shape[1] > max_length:
+                raise ValueError(f"RBAC prompt needs {queries.shape[1]} tokens, only {max_length} fit before generation")
+            generation_config.eos_token_id = self.model.generation_config.eos_token_id
+            generation_config.pad_token_id = processing_class.pad_token_id
+            model_context = nullcontext(self.model)
+        else:
+            queries = processing_class(prompts, padding="max_length", truncation=True, return_tensors="pt", max_length=max_length)["input_ids"]
+            model_context = unwrap_model_for_generation(
+                self.model, self.accelerator, gather_deepspeed3_params=self.args.ds3_gather_for_generation
+            )
+        queries = queries.to(self.accelerator.device)
         decoded_responses = []
         table = defaultdict(list)
-        with unwrap_model_for_generation(
-                self.model, self.accelerator, gather_deepspeed3_params=self.args.ds3_gather_for_generation
-        ) as unwrapped_model:
+        with model_context as unwrapped_model:
+            policy = unwrapped_model if self.sql_eval else unwrapped_model.policy
             with torch.no_grad():
                 for i in range(0, len(prompts), batch_size):
                     query = queries[i : i + batch_size]
                     context_length = query.shape[1]
                     query_response, _, syncode_scores = adjusted_batch_generation(
-                        unwrapped_model.policy,
+                        policy,
                         query,
                         batch_size,
                         processing_class.pad_token_id,
@@ -679,6 +703,12 @@ class PPOWrapper(PPOTrainer):
                     )
                     responses = query_response[:, context_length:]
                     decoded_response = processing_class.batch_decode(responses, skip_special_tokens=True)
+
+                    if self.sql_eval:
+                        if on_tokens is not None:
+                            on_tokens(responses.tolist(), generation_config.eos_token_id)
+                        decoded_responses.extend(decoded_response)
+                        continue
 
                     if self.accelerator.is_main_process:
                         df = pd.DataFrame(table)
@@ -700,7 +730,7 @@ class PPOWrapper(PPOTrainer):
                             )
                         print(f"generation count {int(i / batch_size) + 1} / {int(len(prompts) / batch_size)} ")
 
-        if self.accelerator.is_main_process:
+        if self.sql_eval or self.accelerator.is_main_process:
             return decoded_responses, self.accelerator.is_main_process
         return None, False
 

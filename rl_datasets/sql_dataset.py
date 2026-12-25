@@ -25,12 +25,26 @@ def resolve_training_data(cache_dir):
 
 
 class SQLDatasetHelper:
-    def __init__(self, model_name, cache_dir):
+    def __init__(self, model_name, cache_dir, eval_mode=False):
         # The sample script also uses this module to locate data without loading
         # the training stack. Import training dependencies only when needed.
+        from transformers import AutoConfig, AutoTokenizer
+
+        self.eval_mode = eval_mode
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=cache_dir)
+        self.tokenizer.padding_side = "left"
+        # Keep PAD distinct from EOS without adding an embedding to the base model.
+        if self.tokenizer.pad_token_id is None or self.tokenizer.pad_token_id == self.tokenizer.eos_token_id:
+            self.tokenizer.pad_token = "<|fim_pad|>"
+        if self.tokenizer.pad_token_id is None or self.tokenizer.pad_token_id == self.tokenizer.eos_token_id:
+            raise ValueError("SQL requires a tokenizer with distinct PAD and EOS tokens")
+        config = AutoConfig.from_pretrained(model_name, cache_dir=cache_dir)
+        self.context_limit = config.max_position_embeddings
+        if eval_mode:
+            return
+
         from accelerate import PartialState
         from datasets import Dataset, DatasetDict
-        from transformers import AutoConfig, AutoTokenizer
         from rewards.sql_rewards import SQLScorer
 
         benchmark = Path(os.environ["RBAC_BENCHMARK_DIR"]).expanduser().resolve()
@@ -39,15 +53,6 @@ class SQLDatasetHelper:
         )).expanduser().resolve()
         scorer = SQLScorer(benchmark, db_dir)
         self.reward_kwargs = {"sql_scorer": scorer}
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=cache_dir)
-        self.tokenizer.padding_side = "left"
-        # Keep PAD distinct from EOS without adding an embedding to the base model.
-        if self.tokenizer.pad_token_id is None or self.tokenizer.pad_token_id == self.tokenizer.eos_token_id:
-            self.tokenizer.pad_token = "<|fim_pad|>"
-        if self.tokenizer.pad_token_id is None or self.tokenizer.pad_token_id == self.tokenizer.eos_token_id:
-            raise ValueError("SQL training requires a tokenizer with distinct PAD and EOS tokens")
-        config = AutoConfig.from_pretrained(model_name, cache_dir=cache_dir)
-        self.context_limit = config.max_position_embeddings
         self.model_input_size = 512
         self.target_feature_name = "output"
 

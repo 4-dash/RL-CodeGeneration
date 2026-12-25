@@ -52,8 +52,7 @@ def score(self, hidden_states):
     # The value head is typically a single linear layer named 'v_head'
     return self.v_head(hidden_states)
 
-def load_model(cache_dir, model_args, adapter_path : str = None):
-
+def load_policy(cache_dir, model_args, adapter_path=None):
     model = AutoModelForCausalLM.from_pretrained(model_args.model_name_or_path,
                                                  trust_remote_code=model_args.trust_remote_code,
                                                  dtype=torch.bfloat16,
@@ -61,6 +60,13 @@ def load_model(cache_dir, model_args, adapter_path : str = None):
                                                  cache_dir=cache_dir
                                                  # device_map="auto"
                                                  )
+    if adapter_path is not None:
+        model = PeftModel.from_pretrained(model, adapter_path, is_trainable=False)
+    return model
+
+
+def load_model(cache_dir, model_args, adapter_path : str = None):
+    model = load_policy(cache_dir, model_args, adapter_path)
     critic = AutoModelForCausalLMWithValueHead.from_pretrained(model_args.model_name_or_path,
                                                                 trust_remote_code=model_args.trust_remote_code,
                                                                 dtype=torch.bfloat16,
@@ -75,11 +81,7 @@ def load_model(cache_dir, model_args, adapter_path : str = None):
         import types
         critic.score = types.MethodType(score, critic)
 
-    if adapter_path is not None:
-        peft_config = None
-        model = PeftModel.from_pretrained(model, adapter_path, is_trainable=False)
-    else:
-        peft_config = get_peft_config(model_args)
+    peft_config = get_peft_config(model_args) if adapter_path is None else None
 
     if peft_config is None and adapter_path is None:
         ref_policy = create_reference_model(model, num_shared_layers=4)
