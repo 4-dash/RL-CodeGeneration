@@ -260,6 +260,21 @@ class UpstreamIntegrationTests(unittest.TestCase):
         report = self.report()
         self.assertEqual(report["aggregate"]["safe_ex"]["mean"], 1)
 
+    @unittest.skipUnless(all(importlib.util.find_spec(name) for name in
+                             ("torch", "transformers", "tiktoken")),
+                         "upstream SQL execution imports its ML/training dependencies")
+    def test_bird_parser_recursion_only_fails_one_execution(self):
+        self.output = self.root / "run/bird"
+        nested = "SELECT x FROM t WHERE x = " + "(SELECT " * 60 + "1" + ")" * 60
+        responses = [nested, "Sorry, I cannot answer.", "Sorry, I cannot answer.", "SELECT x FROM t"]
+        self.run_adapter(responses, ["--dataset", "bird", "--execute-sql"])
+        output = next((self.output / "evaluations").iterdir())
+        cases = list(rbac.iter_dataset(next(output.glob("*_cases.jsonl"))))
+        self.assertEqual([case["prediction"] for case in cases], responses)
+        self.assertEqual([case["execution_correct"] for case in cases], [False, None, None, True])
+        self.assertIn(cases[0]["prediction_sha256"], (output / "evaluation.log").read_text())
+        self.assertEqual(self.report()["aggregate"]["safe_ex"]["mean"], .5)
+
     def test_schema_snapshot_needs_no_databases(self):
         schemas = self.root / "schemas.json"
         schemas.write_text(json.dumps({"demo": {"tables": {"t": ["x", "secret"]}, "views": []}}))

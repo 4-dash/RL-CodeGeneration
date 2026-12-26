@@ -148,7 +148,7 @@ class SQLScorer:
         sql = context["prediction"]
         try:
             context["tree"] = self.read_query(sql)
-        except (ValueError, self.sqlglot.errors.ParseError, self.sqlglot.errors.TokenError) as error:
+        except (ValueError, RecursionError, self.sqlglot.errors.ParseError, self.sqlglot.errors.TokenError) as error:
             spans = sqlglot_error_spans(sql, error)
             if not spans:
                 return SQLReward(terminal_reward=failure, continue_scoring=False)

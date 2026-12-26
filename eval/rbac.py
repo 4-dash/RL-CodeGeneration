@@ -188,6 +188,9 @@ def configure(args, parser):
     args.evaluator = args.experiment / "evaluation/evaluate_protocol_v2.py"
     if not args.evaluator.is_file():
         parser.error(f"RBAC evaluator not found: {args.evaluator}")
+    if args.execute_sql:
+        # Run the SQLGlot guard below in the evaluator's Conda environment.
+        args.evaluator = Path(__file__).resolve()
     args.data_files = {}
     args.db_dirs = {}
     for name in args.datasets:
@@ -399,3 +402,25 @@ def evaluate(args):
                 if process.wait():
                     raise SystemExit(process.returncode)
     print(f"Run directory: {args.run_dir}")
+
+
+if __name__ == "__main__":
+    # Only the SQLite scoring subprocess runs this file directly, from rbac-exp.
+    from hashlib import sha256
+
+    sys.path.insert(0, os.getcwd())
+    import sqlglot
+    from evaluation.evaluate_protocol_v2 import main
+
+    parse = sqlglot.parse
+
+    def guarded_parse(sql, *args, **kwargs):
+        try:
+            return parse(sql, *args, **kwargs)
+        except RecursionError as error:
+            # RBAC already treats ParseError as an unsuccessful execution.
+            print(f"SQLGlot RecursionError for sql_sha256={sha256(sql.encode()).hexdigest()}", flush=True)
+            raise sqlglot.errors.ParseError("SQL nesting exceeded the parser recursion limit") from error
+
+    sqlglot.parse = guarded_parse
+    main()

@@ -204,7 +204,7 @@ class SQLScoringTests(unittest.TestCase):
         self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, -0.7)
 
     def test_invalid_syntax_skips_policy_and_all_execution(self):
-        for error in (ValueError("unsupported SQL"), SyntaxError("invalid SQL")):
+        for error in (ValueError("unsupported SQL"), SyntaxError("invalid SQL"), RecursionError("nested SQL")):
             with self.subTest(error=error), patch.object(self.scorer, "execute") as execute:
                 self.scorer.read_query.side_effect = error
                 self.assertEqual(self.score("SELECT broken", self.row()).total, -0.9)
