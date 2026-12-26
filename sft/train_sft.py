@@ -5,7 +5,11 @@ import os
 from transformers import AutoTokenizer
 from trl import ModelConfig, ScriptArguments, SFTConfig
 
-from sft.sft_dataset_utils import get_robo_instruct_sft_dataset, get_open_code_instruct_sft_dataset
+from sft.sft_dataset_utils import (
+    get_robo_instruct_sft_dataset,
+    get_open_code_instruct_sft_dataset,
+    get_sql_sft_dataset,
+)
 from sft.sft_wrapper import SFTWrapper
 
 # Cache location for HuggingFace models/datasets, same convention as main.py.
@@ -16,6 +20,7 @@ HF_HOME = os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
 DATASET_BUILDERS = {
     "zichao22/robo-instruct": get_robo_instruct_sft_dataset,
     "nvidia/OpenCodeInstruct": get_open_code_instruct_sft_dataset,
+    "sharkiefff/RBAC-Text2SQL-Benchmark": get_sql_sft_dataset,
 }
 
 
@@ -86,7 +91,7 @@ if __name__ == "__main__":
         model_args=model_args,
         sft_args=sft_args,
         train_dataset=dataset["train"],
-        eval_dataset=dataset["test"],
+        eval_dataset=dataset.get("test"),
         tokenizer=tokenizer,
         cache_dir=HF_HOME,
         adapter_path=args.adapter_path,

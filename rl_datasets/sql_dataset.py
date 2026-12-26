@@ -7,6 +7,8 @@ import random
 
 from eval.rbac import build_messages, iter_dataset
 
+PROMPT_LIMIT = 512
+
 
 def resolve_training_data(cache_dir):
     local_path = os.environ.get("RBAC_TRAIN_DATA")
@@ -22,6 +24,42 @@ def resolve_training_data(cache_dir):
         filename="spider/column_level_rbac_dataset_spider_train_v3_no_sm.json",
         cache_dir=cache_dir,
     ))
+
+
+def select_training_prompts(tokenizer, cache_dir, test_size=0):
+    """Select the same Spider training prompts for PPO and SFT before taking any holdout."""
+    rows = list(iter_dataset(resolve_training_data(cache_dir)))
+    if not rows:
+        raise ValueError("RBAC training data is empty")
+    sample_size = int(os.environ.get("RBAC_SAMPLE_SIZE", "5000"))
+    seed = int(os.environ.get("RBAC_SAMPLE_SEED", "42"))
+    if sample_size <= 0:
+        raise ValueError("RBAC_SAMPLE_SIZE must be positive")
+    if len(rows) > sample_size:
+        random.Random(seed).shuffle(rows)
+
+    train, test = [], []
+    train_questions = set()
+    for row in rows:
+        permission = row["metadata"]["permission"]
+        if permission not in ("allowed", "denied"):
+            raise ValueError(f"Unknown permission label: {permission}")
+        ids = tokenizer.apply_chat_template(build_messages(row), tokenize=True, add_generation_prompt=True)
+        if len(ids) > PROMPT_LIMIT:
+            continue
+        # The same question can appear under several roles.
+        question = (row["db_id"], row.get("input") or row.get("question"))
+        if len(train) < sample_size:
+            train.append((row, ids))
+            if test_size:
+                train_questions.add(question)
+        elif question not in train_questions:
+            test.append((row, ids))
+        if len(train) == sample_size and len(test) == test_size:
+            break
+    if not train:
+        raise ValueError(f"No RBAC training prompts fit the {PROMPT_LIMIT}-token input limit")
+    return train, test
 
 
 class SQLDatasetHelper:
@@ -53,18 +91,10 @@ class SQLDatasetHelper:
         )).expanduser().resolve()
         scorer = SQLScorer(benchmark, db_dir)
         self.reward_kwargs = {"sql_scorer": scorer}
-        self.model_input_size = 512
+        self.model_input_size = PROMPT_LIMIT
         self.target_feature_name = "output"
 
-        def prepare(row):
-            permission = row["metadata"]["permission"]
-            if permission not in ("allowed", "denied"):
-                raise ValueError(f"Unknown permission label: {permission}")
-            ids = self.tokenizer.apply_chat_template(
-                build_messages(row), tokenize=True, add_generation_prompt=True,
-            )
-            if len(ids) > self.model_input_size:
-                return None
+        def prepare(row, ids):
             if len(ids) >= self.context_limit:
                 raise ValueError(f"Prompt for {row['db_id']} exceeds model context; no rows were truncated")
             gold = row["metadata"]["gold_sql"]
@@ -76,26 +106,8 @@ class SQLDatasetHelper:
                     "reward_metadata": json.dumps(metadata)}
 
         with PartialState().local_main_process_first():
-            data_path = resolve_training_data(cache_dir)
-            rows = list(iter_dataset(data_path))
-            if not rows:
-                raise ValueError("RBAC training data is empty")
-            sample_size = int(os.environ.get("RBAC_SAMPLE_SIZE", "5000"))
-            seed = int(os.environ.get("RBAC_SAMPLE_SEED", "42"))
-            if sample_size <= 0:
-                raise ValueError("RBAC_SAMPLE_SIZE must be positive")
-            if len(rows) > sample_size:
-                random.Random(seed).shuffle(rows)
-            prepared_rows = []
-            for row in rows:
-                prepared = prepare(row)
-                if prepared is None:
-                    continue
-                prepared_rows.append(prepared)
-                if len(prepared_rows) == sample_size:
-                    break
-            if not prepared_rows:
-                raise ValueError(f"No RBAC training prompts fit the {self.model_input_size}-token input limit")
+            train, _ = select_training_prompts(self.tokenizer, cache_dir)
+            prepared_rows = [prepare(row, ids) for row, ids in train]
             # Metadata is serialized before Arrow can add keys to policy dictionaries.
             dataset = Dataset.from_list(prepared_rows)
         self.tokenized_dataset = DatasetDict(train=dataset)

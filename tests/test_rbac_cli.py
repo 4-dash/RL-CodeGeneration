@@ -153,6 +153,25 @@ if os.environ.get("MOCK_FAIL") == "evaluation":
             self.assertEqual(Path(self.calls()[-1][1]).resolve(), policy)
             self.assertIn(f"adapter={policy}", (self.latest() / "run_info.txt").read_text())
 
+    def test_sft_results_and_latest_generation_are_separate(self):
+        self.env.pop("RBAC_RESULTS_DIR")
+        project = Path(self.env["RBAC_PROJECT_DIR"])
+        self.results = project / "rbac_results"
+        self.run_cli("generate", options=["--dataset", "bird"])
+        original = self.snapshot(self.results)
+        checkpoint = self.root / "sft/checkpoint-42"
+        policy = checkpoint / "policy"
+        policy.mkdir(parents=True)
+        (policy / "adapter_model.safetensors").touch()
+        self.run_cli(options=["--output-dir", str(self.root), "--checkpoint", "sft/checkpoint-42",
+                              "--dataset", "spider"])
+        sft = project / "rbac_sft_results"
+        run = Path((sft / "latest_generation.txt").read_text().strip())
+        self.assertEqual(run.parent, sft)
+        self.run_cli("evaluate", options=["--results-dir", str(sft)])
+        self.assertEqual(len(list((run / "spider/evaluations").iterdir())), 2)
+        self.assertEqual(self.snapshot(self.results), original)
+
     def test_repeated_runs_preserve_all_old_files_in_distinct_directories(self):
         self.run_cli()
         first = self.latest()

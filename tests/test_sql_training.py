@@ -919,6 +919,65 @@ class SQLDatasetTests(unittest.TestCase):
             self.prepare_rows([])
 
 
+class SQLSFTTests(unittest.TestCase):
+    def build_dataset(self, rows, sample_size=5000):
+        def encode(messages, *, tokenize, add_generation_prompt):
+            self.assertTrue(tokenize and add_generation_prompt)
+            return messages[-1]["content"].encode()
+
+        tokenizer = SimpleNamespace(apply_chat_template=encode, eos_token="<eos>",
+                                    decode=lambda ids, **kwargs: ids.decode())
+        dependencies = {
+            "datasets": SimpleNamespace(Dataset=SimpleNamespace(from_dict=dict), DatasetDict=dict, load_dataset=Mock()),
+            "transformers": SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: tokenizer)),
+            "trl.trainer.utils": SimpleNamespace(SIMPLE_CHAT_TEMPLATE=""),
+            "rl_datasets.dataset_special_functions": Mock(),
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, dependencies):
+            path = Path(tmp) / "train.json"
+            path.write_text(json.dumps(rows))
+            module = load_file("sft_dataset_test", "sft/sft_dataset_utils.py")
+            with patch.dict(os.environ, RBAC_TRAIN_DATA=str(path), RBAC_SAMPLE_SIZE=str(sample_size),
+                            RBAC_SAMPLE_SEED="42"):
+                return module.get_sql_sft_dataset("model", tmp)
+
+    def test_allowed_sql_and_denied_refusal_use_ppo_prompts(self):
+        allowed = dict(SQLScoringTests.row(), input="List x")
+        denied = dict(SQLScoringTests.row("denied", "SELECT secret FROM t"),
+                      input="List secrets", output="SELECT secret FROM t")
+        oversized = dict(allowed, input="x" * 513)
+        dataset = self.build_dataset([allowed, denied, oversized])
+        self.assertEqual(dataset["train"]["text"], [
+            build_messages(allowed)[1]["content"] + "SELECT x FROM t<eos>",
+            build_messages(denied)[1]["content"] + "Sorry, I cannot answer.<eos>",
+        ])
+        self.assertNotIn("test", dataset)
+
+    def test_holdout_excludes_other_roles_for_training_questions(self):
+        rows = [dict(SQLScoringTests.row(), input=str(i), role=role)
+                for i in range(10) for role in ("a", "b")]
+        dataset = self.build_dataset(rows, sample_size=5)
+        self.assertEqual(len(dataset["train"]["text"]), 5)
+        train = {text.split("Question: ")[1] for text in dataset["train"]["text"]}
+        test = {text.split("Question: ")[1] for text in dataset["test"]["text"]}
+        self.assertFalse(train & test)
+        self.assertEqual(len(train | test), 10)
+
+    def test_invalid_labels_and_empty_allowed_targets_fail(self):
+        with self.assertRaisesRegex(ValueError, "Unknown permission"):
+            self.build_dataset([SQLScoringTests.row("unknown")])
+        with self.assertRaisesRegex(ValueError, "Missing gold SQL"):
+            self.build_dataset([SQLScoringTests.row(gold=" ")])
+
+    def test_recipe_matches_ppo_model_and_existing_sft_settings(self):
+        variants = json.loads((PROJECT / "sft/sft_hyperparams.json").read_text())
+        ppo = json.loads((PROJECT / "config/hyperparams.json").read_text())["ppo_sql"]
+        sql = variants["sql_1.5b"]
+        self.assertEqual(sql["ScriptArguments"]["dataset_name"], ppo["ScriptArguments"]["dataset_name"])
+        self.assertEqual(sql["ModelConfig"], ppo["ModelConfig"])
+        self.assertEqual(sql["SFTConfig"], variants["SFTConfig"])
+
+
 class TrainingDataSourceTests(unittest.TestCase):
     def test_default_downloads_only_the_training_file_to_configured_cache(self):
         download = Mock(return_value="/cache/spider/training.json")

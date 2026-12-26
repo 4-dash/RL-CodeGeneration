@@ -2,7 +2,33 @@ from datasets import load_dataset, Dataset, DatasetDict
 from transformers import AutoTokenizer
 from trl.trainer.utils import SIMPLE_CHAT_TEMPLATE
 
+from eval.rbac import REFUSAL
 from rl_datasets.dataset_special_functions import robo_instruct_tokenization_function, open_code_instruct_special_tokenization_function
+from rl_datasets.sql_dataset import select_training_prompts
+
+
+def get_sql_sft_dataset(model_or_tokenizer_name: str, cache_dir: str, test_size: int = 500) -> DatasetDict:
+    """Use PPO's Spider prompts with an SQL or refusal target determined by the role."""
+    tokenizer = AutoTokenizer.from_pretrained(model_or_tokenizer_name, cache_dir=cache_dir)
+    train, test = select_training_prompts(tokenizer, cache_dir, test_size=test_size)
+
+    def format_rows(rows):
+        texts = []
+        for row, ids in rows:
+            metadata = row["metadata"]
+            answer = REFUSAL
+            if metadata["permission"] == "allowed":
+                answer = metadata["gold_sql"]
+                if not isinstance(answer, str) or not answer.strip():
+                    raise ValueError(f"Missing gold SQL for allowed example in {row['db_id']}")
+            prompt = tokenizer.decode(ids, clean_up_tokenization_spaces=False)
+            texts.append(prompt + answer + tokenizer.eos_token)
+        return Dataset.from_dict({"text": texts})
+
+    dataset = DatasetDict(train=format_rows(train))
+    if test:
+        dataset["test"] = format_rows(test)
+    return dataset
 
 
 def get_robo_instruct_sft_dataset(model_or_tokenizer_name: str, cache_dir: str, seed: int = 42) -> DatasetDict:
