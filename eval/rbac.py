@@ -14,9 +14,11 @@ from time import perf_counter
 import traceback
 
 
+LIVE_HOME = Path("data/livesqlbench-full-postgresql")
 DATA_FILES = {
     "spider": "spider/column_level_rbac_dataset_spider_v3_no_sm.json",
     "bird": "bird/column_level_rbac_dataset_bird_v3_no_sm.json",
+    "livesqlbench": "livesqlbench-full/crud_rbac_dataset_v3_no_sm.gt.json",
 }
 DB_DIRS = {
     "spider": "data/spider/database",
@@ -134,7 +136,7 @@ def add_arguments(parser):
     group.add_argument("--results-dir", type=Path, default=os.getenv("RBAC_RESULTS_DIR", project / "rbac_results"))
     group.add_argument("--run-dir", type=Path, default=os.getenv("RBAC_OUTPUT_DIR") or None,
                        help="New generation directory, or existing predictions with --evaluate-only.")
-    group.add_argument("--dataset", choices=DATA_FILES, help="Default is both Spider and BIRD.")
+    group.add_argument("--dataset", choices=DATA_FILES, help="Default is Spider, BIRD and LiveSQLBench.")
     group.add_argument("--data", type=Path, help="Override the selected dataset JSON or JSONL.")
     group.add_argument("--db-dir", type=Path, help="Override the selected SQLite database directory.")
     group.add_argument("--schemas", type=Path, help="Schema snapshot for policy-only scoring.")
@@ -178,7 +180,7 @@ def configure(args, parser):
         names = (args.run_dir / "datasets.txt").read_text().split()
     args.datasets = names or list(DATA_FILES)
     if len(set(args.datasets)) != len(args.datasets) or any(name not in DATA_FILES for name in args.datasets):
-        parser.error("Select spider and/or bird once each")
+        parser.error("Select each dataset at most once from spider, bird and livesqlbench")
     if len(args.datasets) > 1 and (args.data or args.db_dir or args.schemas):
         parser.error("Select one --dataset for --data, --db-dir or --schemas")
     if args.schemas and not args.schemas.is_file():
@@ -195,13 +197,21 @@ def configure(args, parser):
     args.db_dirs = {}
     for name in args.datasets:
         data = args.data or args.benchmark_dir / "data/selected" / DATA_FILES[name]
-        db = args.db_dir or Path(os.getenv(f"RBAC_{name.upper()}_DB_DIR", args.benchmark_dir / DB_DIRS[name]))
         args.data_files[name] = data
-        args.db_dirs[name] = db.resolve()
         if not args.evaluate_only and not data.is_file():
-            parser.error(f"Dataset not found: {data}")
-        if not args.generate_only and (args.execute_sql or not args.schemas) and not db.is_dir():
-            parser.error(f"Database directory not found: {db}")
+            hint = ". Run scripts/setup_livesqlbench.sh first" if name == "livesqlbench" else ""
+            parser.error(f"Dataset not found: {data}{hint}")
+        needs_db = not args.generate_only and (args.execute_sql or not args.schemas)
+        if name == "livesqlbench":
+            if args.db_dir:
+                parser.error("--db-dir is only for SQLite datasets")
+            if needs_db and not (args.benchmark_dir / LIVE_HOME / "pgdata/PG_VERSION").is_file():
+                parser.error("Run scripts/setup_livesqlbench.sh to prepare PostgreSQL first")
+        else:
+            db = args.db_dir or Path(os.getenv(f"RBAC_{name.upper()}_DB_DIR", args.benchmark_dir / DB_DIRS[name]))
+            args.db_dirs[name] = db.resolve()
+            if needs_db and not db.is_dir():
+                parser.error(f"Database directory not found: {db}")
         if args.evaluate_only:
             folder = prediction_dir(args, name)
             for filename in ("role_data.json", "predictions.jsonl"):
@@ -279,7 +289,8 @@ def prepare_run(args, num_processes):
     counts = {}
     for name in args.datasets:
         folder = args.run_dir / name
-        folder.mkdir()
+        # LiveSQLBench snapshots contain the private reference SQL.
+        folder.mkdir(mode=0o700 if name == "livesqlbench" else 0o777)
         counts[name] = snapshot_dataset(args.data_files[name], folder / "role_data.json", args.limit or None)
     return args.run_dir, counts
 
@@ -384,17 +395,24 @@ def evaluate(args):
         print(f"Evaluating {name} -> {output}", flush=True)
         command = [
             os.getenv("CONDA_EXE", "conda"), "run", "--no-capture-output",
-            "-n", os.getenv("RBAC_EVALUATION_ENV", "rolesql"), "python", str(args.evaluator),
-            "--dataset", name, "--role_json", str(folder / "role_data.json"),
-            "--prediction_path", str(folder / "predictions.jsonl"),
-            "--db_dir", str(args.db_dirs[name]), "--output_dir", str(output),
+            "-n", os.getenv("RBAC_EVALUATION_ENV", "rolesql"), "python",
         ]
+        cwd = args.experiment
+        if name == "livesqlbench" and (args.execute_sql or not args.schemas):
+            cwd = Path(__file__).resolve().parents[1]
+            command.extend(["-u", "-m", "eval.livesqlbench", "score", "--benchmark-dir", str(args.benchmark_dir)])
+        else:
+            command.extend([str(args.evaluator), "--dataset", name])
+            if name in args.db_dirs:
+                command.extend(["--db_dir", str(args.db_dirs[name])])
+        command.extend(["--role_json", str(folder / "role_data.json"),
+                        "--prediction_path", str(folder / "predictions.jsonl"), "--output_dir", str(output)])
         if args.schemas:
             command.extend(["--schemas", str(args.schemas.resolve())])
         if args.execute_sql:
             command.append("--execute_sql")
         with (output / "evaluation.log").open("w") as log:
-            with subprocess.Popen(command, cwd=args.experiment, stdout=subprocess.PIPE,
+            with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True) as process:
                 for line in process.stdout:
                     print(line, end="", flush=True)

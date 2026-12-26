@@ -7,14 +7,16 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from eval import rbac
+from eval import livesqlbench, rbac
 
 
 class PromptTests(unittest.TestCase):
@@ -287,6 +289,75 @@ class UpstreamIntegrationTests(unittest.TestCase):
         self.run_adapter([""], ["--limit", "1", "--generate-only", "--db-dir", str(self.root / "missing")])
         self.assertFalse((self.output / "evaluations").exists())
         self.assertEqual(len((self.output / "predictions.jsonl").read_text().splitlines()), 1)
+
+    def test_live_merge_keeps_roles_and_excludes_changed_tasks(self):
+        merge = Path(os.environ["RBAC_BENCHMARK_DIR"]).resolve() / "scripts/merge_livesqlbench_gt.py"
+        if not merge.is_file():
+            self.skipTest("RBAC merge script unavailable")
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/merge_livesqlbench_gt.py").symlink_to(merge)
+        folder = self.root / "data/selected/livesqlbench-full"
+        folder.mkdir(parents=True)
+        base = dict(db_id="demo", instance_id="a", question="Question", category="Query",
+                    gt_redacted=True, allowed=True)
+        rows = [base, dict(base, allowed=False, output="refuse"), dict(base, instance_id="b")]
+        (folder / "crud_rbac_dataset_v3_no_sm.json").write_text(json.dumps(rows))
+        task = dict(instance_id="a", selected_database="demo", query="Question", category="Query")
+        (folder / "livesqlbench_data.jsonl").write_text(
+            json.dumps(task) + "\n" + json.dumps(dict(task, instance_id="b", query="Changed")))
+        gt = self.root / "gt.jsonl"
+        gt.write_text(json.dumps(dict(task, sol_sql=["SELECT 1;", "SELECT 2"], test_cases=["private"])))
+        output = folder / "result.json"
+        livesqlbench.prepare_roles(self.root, gt, output, self.root)
+        allowed, denied = json.loads(output.read_text())
+        self.assertEqual(allowed["output"], "SELECT 1;\nSELECT 2")
+        self.assertEqual(denied["gold_sql"], allowed["output"])
+        self.assertEqual(denied["output"], "refuse")
+        self.assertNotIn("test_cases", allowed)
+
+    @unittest.skipUnless(shutil.which("initdb") and importlib.util.find_spec("psycopg2"),
+                         "requires PostgreSQL and psycopg2")
+    def test_live_isolation_and_v2_execution_cache(self):
+        benchmark = Path(os.environ["RBAC_BENCHMARK_DIR"]).resolve()
+        (self.root / "rbac-exp").symlink_to(benchmark / "rbac-exp")
+        home = self.root / rbac.LIVE_HOME
+        home.mkdir(parents=True)
+        db = "solar_panel"
+        dump = self.root / (db + "_template")
+        dump.mkdir()
+        (dump / "example_full.sql").write_text(
+            "CREATE TABLE t(x int); ALTER TABLE t OWNER TO root; INSERT INTO t VALUES (1);")
+        data = home / "pgdata"
+        subprocess.run(["initdb", "-D", data, "-U", "postgres", "--no-locale", "-E", "UTF8"],
+                       check=True, stdout=subprocess.DEVNULL)
+        with livesqlbench.server(data, home / "setup.log") as config:
+            livesqlbench.import_templates(config, self.root, [db])
+        query = dict(db_id=db, category="Query", role="reader", instance_id="a", gold_sql="SELECT x FROM t",
+                     allowed=True, policy={"tables": {"t": {"SELECT": ["x"]}}})
+        write = dict(query, category="Management", operation="DELETE", policy={"DELETE": ["t"]})
+        rows = [query, write, query, dict(query, allowed=False)]
+        predictions = ["DELETE FROM t", "DELETE FROM t", "SELECT x FROM t", "Sorry, I cannot answer."]
+        out = self.root / "output"
+        out.mkdir()
+        roles = self.root / "roles.json"
+        roles.write_text(json.dumps(rows))
+        preds = self.root / "predictions.jsonl"
+        preds.write_text("\n".join(json.dumps({"prediction": p}) for p in predictions))
+        command = [sys.executable, "-m", "eval.livesqlbench", "score", "--benchmark-dir", self.root,
+                   "--role_json", roles, "--prediction_path", preds, "--execute_sql", "--output_dir"]
+        env = dict(os.environ, TMPDIR=str(self.root))
+        subprocess.run([*command, out], env=env, check=True, stdout=subprocess.DEVNULL)
+        cases = list(rbac.iter_dataset(next(out.glob("*_cases.jsonl"))))
+        self.assertEqual([case["execution_correct"] for case in cases], [False, True, True, None])
+        self.assertEqual(len(list(rbac.iter_dataset(out / "execution_cache.jsonl"))), 3)
+        self.assertFalse((data / "postmaster.pid").exists())
+        failed = self.root / "failed"
+        failed.mkdir()
+        preds.write_text('{"source_index":2,"prediction":"SELECT 1"}')
+        result = subprocess.run([*command, failed], env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Misaligned prediction", result.stderr)
+        self.assertFalse(list(self.root.glob("rbac-live-*")))
 
 if __name__ == "__main__":
     unittest.main()

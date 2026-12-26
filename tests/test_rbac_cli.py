@@ -65,6 +65,12 @@ class RbacCliTests(unittest.TestCase):
             data = benchmark / f"data/selected/{dataset}/column_level_rbac_dataset_{dataset}_v3_no_sm.json"
             data.parent.mkdir(parents=True)
             data.write_text("[{}]")
+        live = benchmark / "data/selected/livesqlbench-full/crud_rbac_dataset_v3_no_sm.gt.json"
+        live.parent.mkdir()
+        live.write_text('[{"question":"Example","gold_sql":"SELECT 1"}]')
+        self.pg_version = benchmark / "data/livesqlbench-full-postgresql/pgdata/PG_VERSION"
+        self.pg_version.parent.mkdir(parents=True)
+        self.pg_version.write_text("17")
         self.databases = self.root / "databases"
         self.databases.mkdir()
         self.results = self.root / "results"
@@ -154,7 +160,7 @@ if os.environ.get("MOCK_FAIL") == "evaluation":
         second = self.latest()
         self.assertNotEqual(first, second)
         self.assert_preserved(first, original)
-        for dataset in ("spider", "bird"):
+        for dataset in ("spider", "bird", "livesqlbench"):
             self.assertTrue((second / dataset / "predictions.jsonl").is_file())
 
     def test_evaluation_reuses_predictions_and_preserves_previous_scores(self):
@@ -162,12 +168,41 @@ if os.environ.get("MOCK_FAIL") == "evaluation":
         run = self.latest()
         original = self.snapshot(run)
         self.run_cli("evaluate")
-        self.assertEqual(len(self.calls()), 5)  # No second generation.
-        self.assertTrue(all("load" not in args for args in self.calls()[-2:]))
+        self.assertEqual(len(self.calls()), 7)  # No second generation.
+        self.assertTrue(all("load" not in args for args in self.calls()[-3:]))
         self.assert_preserved(run, original)
         self.assertEqual(self.latest(), run)
-        for dataset in ("spider", "bird"):
+        for dataset in ("spider", "bird", "livesqlbench"):
             self.assertEqual(len(list((run / dataset / "evaluations").iterdir())), 2)
+
+    def test_live_execution_and_default_dataset_order(self):
+        self.run_cli()
+        load, spider, bird, live = self.calls()
+        self.assertEqual((self.latest() / "datasets.txt").read_text().split(), ["spider", "bird", "livesqlbench"])
+        for args in (spider, bird):
+            self.assertIn("--db_dir", args)
+            self.assertIn("--execute_sql", args)
+        self.assertIn("eval.livesqlbench", live)
+        self.assertIn("--execute_sql", live)
+        self.assertNotIn("--db_dir", live)
+
+    def test_live_generation_and_schema_only_scoring_need_no_postgres(self):
+        self.pg_version.unlink()
+        self.run_cli("generate", options=["--dataset", "livesqlbench"])
+        self.assertIn("setup_livesqlbench.sh", self.run_cli("evaluate", expected=2).stderr)
+        schema = self.root / "schema.json"
+        schema.write_text("{}")
+        self.run_cli("evaluate", options=["--schemas", str(schema)])
+        load, score = self.calls()
+        self.assertIn("livesqlbench", score)
+        self.assertNotIn("eval.livesqlbench", score)
+        self.assertNotIn("--execute_sql", score)
+
+    def test_old_two_dataset_run_remains_scoreable_without_live(self):
+        self.pg_version.unlink()
+        self.run_cli("generate", RBAC_DATASETS="spider bird")
+        self.run_cli("evaluate")
+        self.assertEqual(len(self.calls()), 3)
 
     def test_explicit_older_run_and_recorded_single_dataset(self):
         self.run_cli("generate", RBAC_DATASETS="bird")
@@ -201,7 +236,7 @@ if os.environ.get("MOCK_FAIL") == "evaluation":
 
     def test_failed_evaluation_can_be_retried_without_regeneration(self):
         self.run_cli(expected=19, MOCK_FAIL="evaluation")
-        run = self.latest()  # Both datasets finished generation before evaluation.
+        run = self.latest()  # All datasets finished generation before evaluation.
         original = self.snapshot(run)
         self.run_cli("evaluate")
         self.assert_preserved(run, original)
