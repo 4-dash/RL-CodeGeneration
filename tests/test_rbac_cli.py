@@ -176,8 +176,12 @@ if os.environ.get("MOCK_FAIL") == "evaluation":
             self.assertEqual(len(list((run / dataset / "evaluations").iterdir())), 2)
 
     def test_live_execution_and_default_dataset_order(self):
+        prepared = self.pg_version.parents[1] / "role_data.json"
+        prepared.write_text('[{"question":"Validated","gold_sql":"SELECT 2"}]')
         self.run_cli()
         load, spider, bird, live = self.calls()
+        snapshot = self.latest() / "livesqlbench/role_data.json"
+        self.assertEqual(json.loads(snapshot.read_text()), json.loads(prepared.read_text()))
         self.assertEqual((self.latest() / "datasets.txt").read_text().split(), ["spider", "bird", "livesqlbench"])
         for args in (spider, bird):
             self.assertIn("--db_dir", args)

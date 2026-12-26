@@ -19,7 +19,7 @@ log=$(mktemp "$logs/setup_$(date -u +%Y%m%dT%H%M%SZ)_XXXXXX.log")
 echo "Setup log: $log"
 run=("$conda_exe" run --no-capture-output -n "$env_name")
 {
-    if ! "${run[@]}" bash -c 'test -x "$CONDA_PREFIX/bin/postgres" && "$CONDA_PREFIX/bin/postgres" --version' |
+    if ! "${run[@]}" bash -c 'if [[ -x "$CONDA_PREFIX/bin/postgres" ]]; then "$CONDA_PREFIX/bin/postgres" --version; fi' |
          grep -q 'PostgreSQL) 17\.'; then
         "$conda_exe" install -y -n "$env_name" -c conda-forge postgresql=17
     fi

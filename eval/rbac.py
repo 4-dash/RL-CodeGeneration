@@ -15,6 +15,7 @@ import traceback
 
 
 LIVE_HOME = Path("data/livesqlbench-full-postgresql")
+LIVE_ROLES = LIVE_HOME / "role_data.json"
 DATA_FILES = {
     "spider": "spider/column_level_rbac_dataset_spider_v3_no_sm.json",
     "bird": "bird/column_level_rbac_dataset_bird_v3_no_sm.json",
@@ -196,7 +197,11 @@ def configure(args, parser):
     args.data_files = {}
     args.db_dirs = {}
     for name in args.datasets:
-        data = args.data or args.benchmark_dir / "data/selected" / DATA_FILES[name]
+        data = args.benchmark_dir / "data/selected" / DATA_FILES[name]
+        # Older setups wrote to the same .gt.json path as RBAC's standalone merge.
+        if name == "livesqlbench" and (args.benchmark_dir / LIVE_ROLES).is_file():
+            data = args.benchmark_dir / LIVE_ROLES
+        data = args.data or data
         args.data_files[name] = data
         if not args.evaluate_only and not data.is_file():
             hint = ". Run scripts/setup_livesqlbench.sh first" if name == "livesqlbench" else ""

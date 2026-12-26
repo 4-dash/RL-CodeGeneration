@@ -13,7 +13,7 @@ import tempfile
 from urllib.request import urlretrieve
 from zipfile import ZipFile
 
-from eval.rbac import DATA_FILES, LIVE_HOME, iter_dataset
+from eval.rbac import DATA_FILES, LIVE_HOME, LIVE_ROLES, iter_dataset
 
 DUMPS_URL = "https://drive.usercontent.google.com/download?id=1V9SFIWebi27JtaDUAScG1xE9ELbYcWLR&export=download&confirm=t"
 DUMPS_SHA256 = "ee56ce91fffd23fd7946b649c3bfceb342c900348e9b63ad697b02314357fb15"
@@ -33,6 +33,7 @@ def prepare_roles(benchmark, gt, destination, work):
     """Use RBAC's join, with explicit SQL strings. 'query' is natural language."""
     relative = DATA_FILES["livesqlbench"].replace(".gt.json", ".json")
     public_dir = benchmark / "data/selected"
+    (public_dir / relative).parent.mkdir(parents=True, exist_ok=True)
     roles = public_file(public_dir / relative,
                         f"https://huggingface.co/datasets/sharkiefff/RBAC-Text2SQL-Benchmark/resolve/main/{relative}")
     metadata = public_file(roles.parent / "livesqlbench_data.jsonl",
@@ -135,12 +136,12 @@ def setup(args):
     benchmark = args.benchmark_dir
     home = benchmark / LIVE_HOME
     data = home / "pgdata"
-    roles = benchmark / "data/selected" / DATA_FILES["livesqlbench"]
+    roles = benchmark / LIVE_ROLES
     if not args.gt.is_file():
         raise FileNotFoundError(args.gt)
-    roles.parent.mkdir(parents=True, exist_ok=True)
-    if data.exists() or roles.exists():
-        raise FileExistsError(f"Existing setup at {data} or {roles}. Use it directly or move it before rebuilding.")
+    for path in (data, roles):
+        if path.exists():
+            raise FileExistsError(f"LiveSQLBench setup already exists at {path}. Left it unchanged.")
     with tempfile.TemporaryDirectory(dir=home) as tmp:
         work = Path(tmp)
         prepare_roles(benchmark, args.gt, work / roles.name, work)

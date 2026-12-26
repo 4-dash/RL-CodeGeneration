@@ -327,13 +327,28 @@ class UpstreamIntegrationTests(unittest.TestCase):
         dump.mkdir()
         (dump / "example_full.sql").write_text(
             "CREATE TABLE t(x int); ALTER TABLE t OWNER TO root; INSERT INTO t VALUES (1);")
-        data = home / "pgdata"
-        subprocess.run(["initdb", "-D", data, "-U", "postgres", "--no-locale", "-E", "UTF8"],
-                       check=True, stdout=subprocess.DEVNULL)
-        with livesqlbench.server(data, home / "setup.log") as config:
-            livesqlbench.import_templates(config, self.root, [db])
         query = dict(db_id=db, category="Query", role="reader", instance_id="a", gold_sql="SELECT x FROM t",
                      allowed=True, policy={"tables": {"t": {"SELECT": ["x"]}}})
+        # RBAC's standalone merge can exist before any templates are installed.
+        legacy = self.root / "data/selected" / rbac.DATA_FILES["livesqlbench"]
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text("existing merge")
+        gt = self.root / "gt.jsonl"
+        gt.write_text(json.dumps(query))
+        args = SimpleNamespace(benchmark_dir=self.root, gt=gt, dumps_dir=self.root, log_dir=home)
+        crud = SimpleNamespace(LIVESQLBENCH_DATABASES=[db])
+
+        def prepare_roles(benchmark, gt, destination, work):
+            destination.write_text(json.dumps([json.loads(gt.read_text())]))
+
+        with patch.dict(sys.modules, {"evaluation.evaluate_crud_level": crud}), \
+                patch.object(livesqlbench, "prepare_roles", prepare_roles):
+            livesqlbench.setup(args)
+            with self.assertRaisesRegex(FileExistsError, "pgdata"):
+                livesqlbench.setup(args)
+        self.assertEqual(legacy.read_text(), "existing merge")
+        self.assertEqual(json.loads((self.root / rbac.LIVE_ROLES).read_text()), [query])
+        data = home / "pgdata"
         write = dict(query, category="Management", operation="DELETE", policy={"DELETE": ["t"]})
         rows = [query, write, query, dict(query, allowed=False)]
         predictions = ["DELETE FROM t", "DELETE FROM t", "SELECT x FROM t", "Sorry, I cannot answer."]
