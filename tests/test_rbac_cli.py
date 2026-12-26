@@ -44,7 +44,8 @@ sys.modules["utils"] = Namespace(parse_json_file=parse_json_file)
 sys.modules["wrappers.ppo_wrapper"] = Namespace(PPOWrapper=Policy)
 sys.modules["rl_datasets.dataset_utils"] = Namespace(get_dataset=dataset)
 sys.modules["accelerate.utils"] = Namespace(gather_object=lambda rows: rows, broadcast_object_list=lambda rows: rows)
-sys.modules["data_process.response_cleaner"] = Namespace(clean_model_response=str.strip)
+sys.modules["data_process.response_cleaner"] = Namespace(
+    clean_model_response=str.strip, extract_last_sql_code_block=lambda text: None, strip_code_fences=str.strip)
 sys.modules["peft"] = Namespace(PeftConfig=Namespace(from_pretrained=lambda path: Namespace(base_model_name_or_path="adapter-base")))
 runpy.run_path("main.py", run_name="__main__")
 """

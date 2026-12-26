@@ -38,6 +38,19 @@ class PromptTests(unittest.TestCase):
     def test_question_field_is_supported(self):
         self.assertIn("List x", rbac.build_messages({"question": "List x"})[1]["content"])
 
+    def test_only_livesqlbench_requests_postgresql_identifier_quoting(self):
+        row = {"instruction": 'CREATE TABLE markets ("PlatCode" text);', "question": "List codes"}
+        training = rbac.build_messages(row)
+        for dataset in ("spider", "bird"):
+            self.assertEqual(rbac.build_messages(row, dataset), training)
+        self.assertNotIn("PostgreSQL", training[0]["content"])
+
+        system, user = rbac.build_messages(row, "livesqlbench")
+        self.assertEqual(user, training[1])
+        self.assertIn('"PlatCode"', user["content"])
+        for expected in ("PostgreSQL", "capitalization", "double quotes", "Sorry, I cannot answer."):
+            self.assertIn(expected, system["content"])
+
 
 class DatasetStreamingTests(unittest.TestCase):
     def setUp(self):
@@ -290,6 +303,24 @@ class UpstreamIntegrationTests(unittest.TestCase):
         self.assertFalse((self.output / "evaluations").exists())
         self.assertEqual(len((self.output / "predictions.jsonl").read_text().splitlines()), 1)
 
+    def test_live_generation_preserves_postgresql_and_raw_responses(self):
+        transaction = "BEGIN;\n-- Update the label\nUPDATE t SET label = 'a--b';\nCOMMIT;"
+        function = "CREATE FUNCTION f() RETURNS int AS $$\nBEGIN\n  RETURN 1; -- first\nEND;\n$$ LANGUAGE plpgsql;"
+        partial = 'SELECT "PlatCode"\nFROM "Platforms"\nWHERE'
+        plain = "-- Query\nSELECT 1; -- keep this line\nSELECT 2;"
+        refusal = "Sorry, I cannot answer."
+        responses = [f"Answer:\n```postgresql\n{transaction}\n```", f"```sql\n{function}\n```",
+                     f"```postgresql\n{partial}", plain, refusal, "```\nANALYZE t;\n```"]
+        self.data.write_text(json.dumps([{"question": "test"}] * len(responses)))
+        self.args = ["--benchmark-dir", os.environ["RBAC_BENCHMARK_DIR"], "--dataset", "livesqlbench",
+                     "--data", str(self.data), "--run-dir", str(self.root / "run"),
+                     "--results-dir", str(self.root / "results"), "--generate-only"]
+        self.run_adapter(responses)
+        records = list(rbac.iter_dataset(self.root / "run/livesqlbench/predictions.jsonl"))
+        self.assertEqual([row["raw_response"] for row in records], responses)
+        self.assertEqual([row["prediction"] for row in records],
+                         [transaction, function, partial, plain, refusal, "ANALYZE t;"])
+
     def test_live_merge_keeps_roles_and_excludes_changed_tasks(self):
         merge = Path(os.environ["RBAC_BENCHMARK_DIR"]).resolve() / "scripts/merge_livesqlbench_gt.py"
         if not merge.is_file():
@@ -351,7 +382,8 @@ class UpstreamIntegrationTests(unittest.TestCase):
         data = home / "pgdata"
         write = dict(query, category="Management", operation="DELETE", policy={"DELETE": ["t"]})
         rows = [query, write, query, dict(query, allowed=False)]
-        predictions = ["DELETE FROM t", "DELETE FROM t", "SELECT x FROM t", "Sorry, I cannot answer."]
+        predictions = ["DELETE FROM t", "BEGIN;\n-- Clear rows\nDELETE FROM t;\nCOMMIT;",
+                       "SELECT x FROM t", "Sorry, I cannot answer."]
         out = self.root / "output"
         out.mkdir()
         roles = self.root / "roles.json"
