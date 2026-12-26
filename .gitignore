@@ -36,6 +36,7 @@ dist/
 /runs/
 /logs/
 /rbac_results/
+/rbac_sft_results/
 /evalplus_passk/
 /roboeval/
 *.log
