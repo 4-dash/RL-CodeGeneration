@@ -58,9 +58,9 @@ def read_results(root):
     return rows
 
 
-def latest_reports(root, method, run=None):
-    """Select the newest scored generation per benchmark, then its last valid attempt."""
-    latest = {}
+def report_history(root, method, run=None):
+    """Keep the last readable attempt per generation and benchmark, oldest run first."""
+    reports = {}
     # Sort by the UTC run name, ignoring parent directories such as pilot/.
     for row in sorted(read_results(root), key=lambda row: Path(row["Run"]).name):
         if row["Status"] != "Reported" or (run is not None and row["Run"] != run):
@@ -73,5 +73,10 @@ def latest_reports(root, method, run=None):
             continue
         if method == "PPO" and adapter and "sft" in Path(adapter).parts:
             continue
-        latest[row["Dataset"]] = row
-    return latest
+        reports[row["Run"], row["Dataset"]] = row
+    return list(reports.values())
+
+
+def latest_reports(root, method, run=None):
+    """Select the newest scored generation per benchmark."""
+    return {row["Dataset"]: row for row in report_history(root, method, run)}

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from analysis.rbac_results import latest_reports, metrics
+from analysis.rbac_results import latest_reports, metrics, report_history
 from eval import livesqlbench, rbac
 
 
@@ -43,6 +43,10 @@ class ReportSelectionTests(unittest.TestCase):
             sft = "run_20261204T000000Z_d"
             report(sft, "spider", "eval_1", adapter="sft/checkpoint-2/policy")
 
+            history = report_history(root, "PPO")
+            self.assertEqual([(row["Run"], row["Dataset"], row["Evaluation"]) for row in history], [
+                (old, "bird", "eval_1"), (old, "spider", "eval_9"), (new, "spider", "eval_2"),
+            ])
             ppo = latest_reports(root, "PPO")
             self.assertEqual(ppo["spider"]["Run"], new)
             self.assertEqual(ppo["spider"]["Evaluation"], "eval_2")
