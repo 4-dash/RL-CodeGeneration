@@ -39,7 +39,8 @@ class ReportSelectionTests(unittest.TestCase):
             report(new, "spider", "eval_1")
             report(new, "spider", "eval_2")
             report(new, "spider", "eval_3", valid=False)
-            report("run_20261203T000000Z_c", "spider", "eval_1", adapter="")
+            base = "run_20261203T000000Z_c"
+            report(base, "spider", "eval_1", adapter="")
             sft = "run_20261204T000000Z_d"
             report(sft, "spider", "eval_1", adapter="sft/checkpoint-2/policy")
 
@@ -53,6 +54,20 @@ class ReportSelectionTests(unittest.TestCase):
             self.assertEqual(ppo["bird"]["Run"], old)
             self.assertEqual(set(latest_reports(root, "PPO", new)), {"spider"})
             self.assertEqual(latest_reports(root, "SFT")["spider"]["Run"], sft)
+
+            first = "baseline/run_20261101T000000Z_a"
+            report(first, "spider", "eval_1", adapter="")
+            report(first, "spider", "eval_2", adapter="")
+            unknown = "run_20261205T000000Z_e"
+            report(unknown, "spider", "eval_1")
+            (root / unknown / "run_info.txt").unlink()
+            self.assertEqual([(row["Run"], row["Evaluation"]) for row in report_history(root, "Base")],
+                             [(first, "eval_2"), (base, "eval_1")])
+            self.assertEqual(latest_reports(root, "Base")["spider"]["Run"], base)
+            self.assertEqual(latest_reports(root, "Base", first)["spider"]["Run"], first)
+            self.assertEqual(latest_reports(root, "Base", new), {})
+            self.assertEqual(latest_reports(root, "PPO", base), {})
+            self.assertEqual(latest_reports(root, "SFT", base), {})
 
 
 class PromptTests(unittest.TestCase):

@@ -67,7 +67,10 @@ def report_history(root, method, run=None):
             continue
         adapter = row["Adapter"]
         # A blank adapter means base model. Older runs can lack metadata altogether.
-        if adapter == "":
+        if method == "Base":
+            if adapter != "":
+                continue
+        elif adapter == "":
             continue
         if method == "PPO" and adapter is None and run is None:
             continue
