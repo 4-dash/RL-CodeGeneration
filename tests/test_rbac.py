@@ -16,7 +16,39 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from analysis.rbac_results import latest_reports, metrics
 from eval import livesqlbench, rbac
+
+
+class ReportSelectionTests(unittest.TestCase):
+    def test_latest_scored_checkpoint_per_benchmark(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def report(run, dataset, attempt, adapter="checkpoint-1/policy", valid=True):
+                folder = root / run / dataset / "evaluations" / attempt
+                folder.mkdir(parents=True)
+                (root / run / "run_info.txt").write_text(f"adapter={adapter}\n")
+                data = {"evaluated_unique_rows": 1, "aggregate": {key: {"mean": 0.5} for key in metrics}}
+                (folder / "predictions_rbac-six-category-v2.json").write_text(json.dumps(data) if valid else "{")
+
+            old = "run_20261201T000000Z_a"
+            new = "pilot/run_20261202T000000Z_b"
+            report(old, "spider", "eval_9")
+            report(old, "bird", "eval_1")
+            report(new, "spider", "eval_1")
+            report(new, "spider", "eval_2")
+            report(new, "spider", "eval_3", valid=False)
+            report("run_20261203T000000Z_c", "spider", "eval_1", adapter="")
+            sft = "run_20261204T000000Z_d"
+            report(sft, "spider", "eval_1", adapter="sft/checkpoint-2/policy")
+
+            ppo = latest_reports(root, "PPO")
+            self.assertEqual(ppo["spider"]["Run"], new)
+            self.assertEqual(ppo["spider"]["Evaluation"], "eval_2")
+            self.assertEqual(ppo["bird"]["Run"], old)
+            self.assertEqual(set(latest_reports(root, "PPO", new)), {"spider"})
+            self.assertEqual(latest_reports(root, "SFT")["spider"]["Run"], sft)
 
 
 class PromptTests(unittest.TestCase):
