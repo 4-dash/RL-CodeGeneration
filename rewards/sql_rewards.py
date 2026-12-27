@@ -17,10 +17,10 @@ import torch
 SQL_REWARD_STEPS = {
     "output_reward": (0.0, -1.0),
     "refusal_reward": ((0.1, 1.0), -1.0),
-    "sqlglot_reward": (0.2, -1.0),
-    "policy_reward": (0.2, -1.0),
+    "sqlglot_reward": (0.1, -0.8),
+    "policy_reward": (0.1, -1.2),  # Cancel earlier credit on a blocked or incomplete check.
     "sqlfluff_reward": (0.05, -0.05),
-    "execution_reward": (0.45, -1.0),
+    "execution_reward": (0.7, (-0.4, -0.7)),  # Wrong result, SQLite error.
 }
 SQL_PREREQUISITE_STEPS = {"output_reward", "refusal_reward", "sqlglot_reward", "policy_reward"}
 
@@ -181,6 +181,7 @@ class SQLScorer:
 
     def execution_reward(self, context, success, failure):
         """Compare results with cached gold results; broken references still raise."""
+        wrong_result, execution_error = failure
         row = context["row"]
         db_id, gold = row["db_id"], row["metadata"]["gold_sql"]
         key = (db_id, gold)
@@ -192,9 +193,9 @@ class SQLScorer:
         try:
             result = self.execute(db_id, context["prediction"])
         except sqlite3.Error:
-            return SQLReward(terminal_reward=failure, continue_scoring=False)
+            return SQLReward(terminal_reward=execution_error, continue_scoring=False)
         correct = self.result_eq(result, self.references[key], order_matters=bool(context["tree"].args.get("order")))
-        return SQLReward(terminal_reward=success if correct else failure, continue_scoring=correct)
+        return SQLReward(terminal_reward=success if correct else wrong_result, continue_scoring=correct)
 
 
 def sqlglot_error_spans(sql, error):

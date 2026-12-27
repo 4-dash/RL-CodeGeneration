@@ -64,11 +64,11 @@ class RewardStageTests(unittest.TestCase):
                 self.assertEqual(group_rewards(functions, config["rewards_coef"]), expected)
 
         *_, config, functions = self.config_loader.parse_json_file(path, "ppo_sql", "sql")
-        self.assertEqual(config["syncode_coef"], 0.1)
+        self.assertEqual(config["syncode_coef"], 0.15)
         base, remaining = group_rewards(functions, config["rewards_coef"])
         self.assertEqual(base, [])
         self.assertEqual([function.__name__ for function, _ in remaining], list(SQL_REWARD_STEPS))
-        self.assertEqual([weight for _, weight in remaining], [1.0] * 6)
+        self.assertEqual([weight for _, weight in remaining], [1.0, 1.0, 1.0, 1.0, 0.5, 1.0])
         self.assertEqual(config["reward_functions"], list(SQL_REWARD_STEPS))
 
     def test_removing_sql_reward_and_coefficient_preserves_other_weights(self):
@@ -184,10 +184,19 @@ class SQLSynCodeTests(unittest.TestCase):
         self.engine.is_valid.side_effect = check
         responses = torch.tensor([[2, 1, 0, 0], [3, 9, 4, 9]])
         scores = self.processor.get_scores(responses)
-        torch.testing.assert_close(scores, torch.tensor([[0., 0., 0., 0.], [0., -1., 0., -1.]]))
+        torch.testing.assert_close(scores, torch.tensor([[0., 0., 0., 0.], [0., -0.25, 0., -0.25]]))
         self.assertEqual(calls, [([[]], [2]), ([[]], [3]), ([[3]], [9]), ([[3, 9]], [4]), ([[3, 9, 4]], [9])])
         self.assertEqual(self.engine.reset.call_count, 2)
         self.tokenizer.batch_decode.assert_not_called()
+
+    def test_sql_penalty_is_bounded_per_response_and_excludes_eos_and_padding(self):
+        config = json.loads((PROJECT / "config/hyperparams.json").read_text())["framework"]["sql"]
+        self.engine.is_valid.side_effect = lambda prefix, token: token.item() != 9
+        responses = torch.tensor([[9, 1] + [0] * 254, [9] * 256, [9, 2, 0] + [9] * 253])
+        syntax = self.processor.get_scores(responses)
+        scores = base_token_scores(responses, self.tokenizer, syntax, config["syncode_coef"], [], None)
+        torch.testing.assert_close(scores.sum(1), torch.tensor([-0.15, -0.15, -0.075]))
+        self.assertEqual(scores[2, 1:].count_nonzero().item(), 0)
 
     def test_sql_ignores_tokens_after_padding_or_eos(self):
         responses = torch.tensor([[0, 3], [1, 4]])

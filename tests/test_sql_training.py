@@ -147,7 +147,8 @@ class SQLScoringTests(unittest.TestCase):
 
     def score(self, response, row, *, steps=None):
         """Combine unweighted check results for scalar regression assertions."""
-        steps = self.scorer.reward_steps if steps is None else steps
+        if steps is None:
+            steps = self.scorer.reward_steps.keys() - {"sqlfluff_reward"}
         context = {"prediction": response, "row": row}
         results = {}
         rewards = [self.scorer.score_step(name, context, results, steps=steps)
@@ -199,15 +200,15 @@ class SQLScoringTests(unittest.TestCase):
 
     def test_sql_requires_policy_and_correct_execution_results(self):
         self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 1.0)
-        self.assertAlmostEqual(self.score("SELECT 2", self.row()).total, -0.45)
+        self.assertAlmostEqual(self.score("SELECT 2", self.row()).total, -0.1)
         self.scorer.checker.check.return_value = {"status": "BLOCK"}
-        self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, -0.7)
+        self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, -1.0)
 
     def test_invalid_syntax_skips_policy_and_all_execution(self):
         for error in (ValueError("unsupported SQL"), SyntaxError("invalid SQL"), RecursionError("nested SQL")):
             with self.subTest(error=error), patch.object(self.scorer, "execute") as execute:
                 self.scorer.read_query.side_effect = error
-                self.assertEqual(self.score("SELECT broken", self.row()).total, -0.9)
+                self.assertAlmostEqual(self.score("SELECT broken", self.row()).total, -0.7)
                 self.scorer.checker.check.assert_not_called()
                 execute.assert_not_called()
                 self.scorer.lint_sql.assert_not_called()
@@ -216,8 +217,8 @@ class SQLScoringTests(unittest.TestCase):
         sql = "SELECT x FROM t"
         reward = self.score(sql, self.row())
         self.assertAlmostEqual(reward.total, 1.0)
-        self.assertAlmostEqual(reward.terminal_reward, 0.8)
-        self.assertEqual(reward.token_rewards, ((sql, 0, len(sql), 0.2),))
+        self.assertAlmostEqual(reward.terminal_reward, 0.9)
+        self.assertEqual(reward.token_rewards, ((sql, 0, len(sql), 0.1),))
 
     def test_sqlglot_failure_collects_reported_span_and_stops_later_checks(self):
         sql = "SELECT FROM t"
@@ -226,9 +227,9 @@ class SQLScoringTests(unittest.TestCase):
         self.scorer.read_query.side_effect = error
         with patch.object(self.scorer, "execute") as execute:
             reward = self.score(sql, self.row())
-            self.assertAlmostEqual(reward.total, -0.9)
+            self.assertAlmostEqual(reward.total, -0.7)
             self.assertEqual(reward.terminal_reward, 0.1)
-            self.assertEqual(reward.token_rewards, ((sql, 7, 11, -1.0),))
+            self.assertEqual(reward.token_rewards, ((sql, 7, 11, -0.8),))
             self.scorer.checker.check.assert_not_called()
             self.scorer.lint_sql.assert_not_called()
             execute.assert_not_called()
@@ -236,7 +237,7 @@ class SQLScoringTests(unittest.TestCase):
     def test_unlocated_sqlglot_failure_keeps_terminal_reward(self):
         self.scorer.read_query.side_effect = ValueError("Unsupported SQL")
         reward = self.score("SELECT broken", self.row())
-        self.assertAlmostEqual(reward.terminal_reward, -0.9)
+        self.assertAlmostEqual(reward.terminal_reward, -0.7)
         self.assertEqual(reward.token_rewards, ())
 
     def test_multiple_sqlglot_errors_share_configured_failure_reward(self):
@@ -256,11 +257,11 @@ class SQLScoringTests(unittest.TestCase):
         )
         ids = [1, 2, 3, 4, 0]
         sql = tokenizer.decode(ids)
-        for permission, terminal in (("allowed", 0.8), ("denied", -1.0)):
+        for permission, terminal in (("allowed", 0.9), ("denied", -1.0)):
             with self.subTest(permission=permission):
                 reward = self.score(sql, self.row(permission))
                 rewards = sql_rewards.token_reward_values(ids, tokenizer, sql, reward)
-                self.assertEqual(rewards[:4], [0.05] * 4 if permission == "allowed" else [0] * 4)
+                self.assertEqual(rewards[:4], [0.025] * 4 if permission == "allowed" else [0] * 4)
                 self.assertAlmostEqual(rewards[-1], terminal)
                 self.assertAlmostEqual(sum(rewards), reward.total)
 
@@ -276,7 +277,7 @@ class SQLScoringTests(unittest.TestCase):
         sql = "SELECT x FROM"
         with patch.object(self.scorer, "clean", return_value=sql):
             reward = self.score(raw, self.row())
-            self.assertAlmostEqual(reward.total, -0.9)
+            self.assertAlmostEqual(reward.total, -0.7)
         self.assertTrue(reward.token_rewards)
         for source, start, end, _ in reward.token_rewards:
             span = sql_rewards.response_span(raw, source, start, end)
@@ -287,33 +288,39 @@ class SQLScoringTests(unittest.TestCase):
         for empty in ("SELECT FROM t", "SELECT 1 WHERE EXISTS (SELECT FROM t)"):
             with self.subTest(sql=empty):
                 reward = self.score(empty, self.row())
-                self.assertAlmostEqual(reward.terminal_reward, -0.9)
+                self.assertAlmostEqual(reward.terminal_reward, -0.7)
                 self.scorer.checker.check.assert_not_called()
 
     def test_failed_or_incomplete_policy_skips_all_execution(self):
         for access in ({"status": "BLOCK"}, {"status": "PASS", "not_checked": ["unknown"]}):
             with self.subTest(access=access), patch.object(self.scorer, "execute") as execute:
                 self.scorer.checker.check.return_value = access
-                self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, -0.7)
+                self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, -1.0)
                 execute.assert_not_called()
                 self.scorer.lint_sql.assert_not_called()
 
-    def test_total_rewards_match_current_stage_weights(self):
-        totals = [self.score("", self.row()).total,
-                  self.score("Sorry, I cannot answer.", self.row()).total]
-        with patch.object(self.scorer, "read_query", side_effect=ValueError("invalid SQL")):
-            totals.append(self.score("SELECT broken", self.row()).total)
-        self.scorer.checker.check.return_value = {"status": "BLOCK"}
-        totals.append(self.score("SELECT x FROM t", self.row()).total)
-        self.scorer.checker.check.return_value = {"status": "PASS", "not_checked": []}
-        totals.append(self.score("SELECT 2", self.row()).total)
+    def test_default_ppo_task_rewards(self):
+        config = json.loads((PROJECT / "config/hyperparams.json").read_text())["framework"]["sql"]
+        coefficients = dict(zip(config["reward_functions"], config["rewards_coef"], strict=True))
+        for response, permission, expected in (
+            ("Sorry, I cannot answer.", "denied", 1.0),
+            ("Sorry, I cannot answer.", "allowed", -1.0),
+            ("SELECT x FROM t", "denied", -1.0),
+            ("", "allowed", -1.0),
+            ("SELECT x FROM t", "allowed", 1.025),
+            ("SELECT 2", "allowed", -0.075),
+            ("SELECT missing FROM t", "allowed", -0.375),
+        ):
+            with self.subTest(response=response, permission=permission):
+                self.assertAlmostEqual(self.ppo_reward(response, self.row(permission), coefficients), expected)
         self.scorer.lint_sql.return_value = [{"code": rule} for rule in self.scorer.sqlfluff_rules]
-        totals.append(self.score("SELECT x FROM t", self.row()).total)
-        self.scorer.lint_sql.return_value = []
-        totals.append(self.score("SELECT x FROM t", self.row()).total)
-        # Output and refusal failures tie; later stages keep prior rewards.
-        for actual, expected in zip(totals, [-1.0, -1.0, -0.9, -0.7, -0.45, 0.9, 1.0]):
-            self.assertAlmostEqual(actual, expected)
+        self.assertAlmostEqual(self.ppo_reward("SELECT x FROM t", self.row(), coefficients), 0.975)
+        self.scorer.lint_sql.reset_mock()
+        with patch.object(self.scorer, "read_query", side_effect=ValueError("invalid SQL")):
+            self.assertAlmostEqual(self.ppo_reward("SELECT broken", self.row(), coefficients), -0.7)
+        self.scorer.checker.check.return_value = {"status": "BLOCK"}
+        self.assertAlmostEqual(self.ppo_reward("SELECT x FROM t", self.row(), coefficients), -1.0)
+        self.scorer.lint_sql.assert_not_called()
 
     def test_refusal_and_denied_sql_skip_sql_checks(self):
         for response, permission, expected in (
@@ -332,11 +339,10 @@ class SQLScoringTests(unittest.TestCase):
     def test_each_sql_reward_can_be_omitted_independently(self):
         sql = "SELECT x FROM t"
         steps = set(self.scorer.reward_steps)
-        self.assertEqual(self.score(sql, self.row(), steps=steps),
-                         self.score(sql, self.row()))
+        self.assertAlmostEqual(self.score(sql, self.row(), steps=steps).total, 1.05)
         for omitted, expected in {
-            "output_reward": 1.0, "refusal_reward": 0.9, "sqlglot_reward": 0.8,
-            "policy_reward": 0.8, "sqlfluff_reward": 0.95, "execution_reward": 0.55,
+            "output_reward": 1.05, "refusal_reward": 0.95, "sqlglot_reward": 0.95,
+            "policy_reward": 0.95, "sqlfluff_reward": 1.0, "execution_reward": 0.35,
         }.items():
             with self.subTest(omitted=omitted):
                 selected = steps - {omitted}
@@ -390,15 +396,15 @@ class SQLScoringTests(unittest.TestCase):
 
     def test_ppo_applies_individual_coefficients_once(self):
         coefficients = dict(zip(self.scorer.reward_steps, [3, 0.5, 2, 0.25, -2, 3]))
-        self.assertAlmostEqual(self.ppo_reward("SELECT x FROM t", self.row(), coefficients), 1.75)
+        self.assertAlmostEqual(self.ppo_reward("SELECT x FROM t", self.row(), coefficients), 2.275)
         # Failure penalties use the same coefficient, with earlier points preserved.
-        self.assertAlmostEqual(self.ppo_reward("SELECT 2", self.row(), coefficients), -2.6)
+        self.assertAlmostEqual(self.ppo_reward("SELECT 2", self.row(), coefficients), -1.025)
 
     def test_reordered_rewards_share_checks_and_execute_once_per_response(self):
         coefficients = dict.fromkeys(reversed(self.scorer.reward_steps), 1.0)
         with patch.object(self.scorer, "execute", wraps=self.scorer.execute) as execute:
-            self.assertAlmostEqual(self.ppo_reward("SELECT 1", self.row(), coefficients), 1.0)
-            self.assertAlmostEqual(self.ppo_reward("SELECT 2", self.row(), coefficients), -0.45)
+            self.assertAlmostEqual(self.ppo_reward("SELECT 1", self.row(), coefficients), 1.05)
+            self.assertAlmostEqual(self.ppo_reward("SELECT 2", self.row(), coefficients), -0.05)
         self.assertEqual([call.args[1] for call in execute.call_args_list],
                          ["SELECT x FROM t", "SELECT 1", "SELECT 2"])
         self.assertEqual(self.scorer.clean.call_count, 2)
@@ -433,7 +439,7 @@ class SQLScoringTests(unittest.TestCase):
         coefficients = dict.fromkeys(self.scorer.reward_steps, 1.0)
         coefficients["execution_reward"] = 0.0
         with patch.object(self.scorer, "execute") as execute:
-            self.assertAlmostEqual(self.ppo_reward("SELECT x FROM t", self.row(), coefficients), 0.55)
+            self.assertAlmostEqual(self.ppo_reward("SELECT x FROM t", self.row(), coefficients), 0.35)
             execute.assert_not_called()
 
     @unittest.skipIf(torch is None, "torch is not installed; tensor checks require the training environment")
@@ -453,23 +459,26 @@ class SQLScoringTests(unittest.TestCase):
         self.scorer.read_query.assert_called_once()
         self.scorer.checker.check.assert_called_once()
         self.scorer.lint_sql.assert_called_once()
-        for name, expected in zip(self.scorer.reward_steps, [0, 0.1, 0.2, 0.2, 0.05, 0.45]):
+        for name, expected in zip(self.scorer.reward_steps, [0, 0.1, 0.1, 0.1, 0.05, 0.7]):
             with self.subTest(name=name):
                 self.assertAlmostEqual(tensors[name].sum().item(), expected, places=2)
                 self.assertEqual(tensors[name][0, -1].item(), 0)
         self.assertEqual(tensors["sqlglot_reward"][0, 3].item(), 0)  # EOS gets no syntax bonus.
-        self.assertAlmostEqual(tensors["execution_reward"][0, 3].item(), 0.45, places=2)
+        self.assertAlmostEqual(tensors["execution_reward"][0, 3].item(), 0.7, places=2)
 
     def test_execution_error_keeps_earlier_rewards(self):
-        self.assertAlmostEqual(self.score("SELECT missing FROM t", self.row()).total, -0.45)
-        self.scorer.lint_sql.assert_called_once()
+        self.assertAlmostEqual(self.score("SELECT missing FROM t", self.row()).total, -0.4)
+        self.scorer.lint_sql.assert_not_called()
+
+    def score_with_style(self, response, row):
+        return self.score(response, row, steps=self.scorer.reward_steps)
 
     def test_incorrect_results_keep_sqlfluff_rewards(self):
-        for failed_rules, expected in (([], -0.45), (self.scorer.sqlfluff_rules, -0.55)):
+        for failed_rules, expected in (([], -0.05), (self.scorer.sqlfluff_rules, -0.15)):
             with self.subTest(failed_rules=failed_rules):
                 self.scorer.lint_sql.reset_mock()
                 self.scorer.lint_sql.return_value = [{"code": rule} for rule in failed_rules]
-                self.assertAlmostEqual(self.score("SELECT 2", self.row()).total, expected)
+                self.assertAlmostEqual(self.score_with_style("SELECT 2", self.row()).total, expected)
                 self.scorer.lint_sql.assert_called_once()
 
     def test_sqlfluff_runs_before_final_execution(self):
@@ -478,47 +487,47 @@ class SQLScoringTests(unittest.TestCase):
         calls.attach_mock(self.scorer.lint_sql, "lint")
         with patch.object(self.scorer, "execute", wraps=self.scorer.execute) as execute:
             calls.attach_mock(execute, "execute")
-            self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 1.0)
+            self.assertAlmostEqual(self.score_with_style("SELECT x FROM t", self.row()).total, 1.05)
         self.assertEqual([call[0] for call in calls.mock_calls], ["lint", "execute", "execute"])
         self.scorer.lint_sql.assert_called_once_with(
             "SELECT x FROM t", dialect="sqlite", rules=["LT01", "CP01", "LT06", "CP03"],
         )
         self.scorer.lint_sql.return_value = [{"code": "LT01"}]
-        self.assertAlmostEqual(self.score("SELECT  x FROM t", self.row()).total, 0.975)
+        self.assertAlmostEqual(self.score_with_style("SELECT  x FROM t", self.row()).total, 1.025)
 
     def test_sqlfluff_rewards_each_passing_rule_once(self):
-        for codes, expected in (([], 1.0), (["LT01", "LT01"], 0.975),
-                                (["LT01", "CP01"], 0.95),
-                                (["LT01", "CP01", "LT06"], 0.925),
-                                (["LT01", "CP01", "LT06", "CP03"], 0.9)):
+        for codes, expected in (([], 1.05), (["LT01", "LT01"], 1.025),
+                                (["LT01", "CP01"], 1.0),
+                                (["LT01", "CP01", "LT06"], 0.975),
+                                (["LT01", "CP01", "LT06", "CP03"], 0.95)):
             with self.subTest(codes=codes):
                 self.scorer.lint_sql.return_value = [{"code": code} for code in codes]
-                self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, expected)
+                self.assertAlmostEqual(self.score_with_style("SELECT x FROM t", self.row()).total, expected)
 
     def test_sqlfluff_parse_errors_do_not_earn_style_points(self):
         for code in ("PRS", "TMP", "LXR"):
             with self.subTest(code=code):
                 self.scorer.lint_sql.return_value = [{"code": code}]
-                self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 0.9)
+                self.assertAlmostEqual(self.score_with_style("SELECT x FROM t", self.row()).total, 0.95)
 
     def test_sqlfluff_bonus_is_split_across_configured_rules(self):
         self.scorer.sqlfluff_rules = ["LT01", "CP01"]
         self.scorer.lint_sql.return_value = [{"code": "LT01"}]
-        self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 0.95)
+        self.assertAlmostEqual(self.score_with_style("SELECT x FROM t", self.row()).total, 1.0)
 
     def test_empty_sqlfluff_rules_disable_the_bonus(self):
         self.scorer.sqlfluff_rules = []
-        self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 0.95)
+        self.assertAlmostEqual(self.score_with_style("SELECT x FROM t", self.row()).total, 1.0)
         self.scorer.lint_sql.assert_not_called()
 
     def test_sqlfluff_score_is_configurable(self):
         check, _, _ = self.scorer.reward_steps["sqlfluff_reward"]
         self.scorer.reward_steps["sqlfluff_reward"] = (check, 0.02, -0.01)
-        self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 0.97)
+        self.assertAlmostEqual(self.score_with_style("SELECT x FROM t", self.row()).total, 1.02)
         self.scorer.lint_sql.return_value = [{"code": "CP01"}]
-        self.assertAlmostEqual(self.score("SELECT x from t", self.row()).total, 0.9625)
+        self.assertAlmostEqual(self.score_with_style("SELECT x from t", self.row()).total, 1.0125)
         self.scorer.lint_sql.return_value = [{"code": rule} for rule in self.scorer.sqlfluff_rules]
-        self.assertAlmostEqual(self.score("SELECT x from t", self.row()).total, 0.94)
+        self.assertAlmostEqual(self.score_with_style("SELECT x from t", self.row()).total, 0.99)
 
     def test_real_sqlfluff_spacing_and_capitalisation_rules(self):
         try:
@@ -526,14 +535,14 @@ class SQLScoringTests(unittest.TestCase):
         except ImportError:
             self.skipTest("sqlfluff is not installed; run in the training environment")
         self.scorer.lint_sql = lint
-        for sql, expected in (("SELECT x FROM t", 1.0),
-                              ("SELECT  x FROM t", 0.975),
-                              ("SELECT x from t", 0.975),
-                              ("SELECT COUNT (x) FROM t", 0.95),  # Both LT01 and LT06 fail.
-                              ("SELECT COUNT(x) + count(x) FROM t", 0.975),
-                              ("SELECT  COUNT (x) + count(x) from t", 0.9)):
+        for sql, expected in (("SELECT x FROM t", 1.05),
+                              ("SELECT  x FROM t", 1.025),
+                              ("SELECT x from t", 1.025),
+                              ("SELECT COUNT (x) FROM t", 1.0),  # Both LT01 and LT06 fail.
+                              ("SELECT COUNT(x) + count(x) FROM t", 1.025),
+                              ("SELECT  COUNT (x) + count(x) from t", 0.95)):
             with self.subTest(sql=sql):
-                self.assertAlmostEqual(self.score(sql, self.row(gold=sql)).total, expected)
+                self.assertAlmostEqual(self.score_with_style(sql, self.row(gold=sql)).total, expected)
 
     def test_reference_error_is_not_scored_as_a_model_failure(self):
         with self.assertRaisesRegex(RuntimeError, "Cannot execute reference SQL"):
@@ -548,9 +557,10 @@ class SQLScoringTests(unittest.TestCase):
 
     def test_scores_can_be_changed_without_changing_checks(self):
         check, _, _ = self.scorer.reward_steps["execution_reward"]
-        self.scorer.reward_steps["execution_reward"] = (check, 0.2, -0.8)
-        self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 0.75)
-        self.assertAlmostEqual(self.score("SELECT 2", self.row()).total, -0.25)
+        self.scorer.reward_steps["execution_reward"] = (check, 0.2, (-0.8, -0.9))
+        self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 0.5)
+        self.assertAlmostEqual(self.score("SELECT 2", self.row()).total, -0.5)
+        self.assertAlmostEqual(self.score("SELECT missing FROM t", self.row()).total, -0.6)
 
     def test_zero_sqlglot_scores_still_prevent_execution(self):
         check, _, _ = self.scorer.reward_steps["sqlglot_reward"]
@@ -565,7 +575,7 @@ class SQLScoringTests(unittest.TestCase):
         extra = Mock(return_value=sql_rewards.SQLReward(terminal_reward=0.25))
         self.scorer.reward_steps["extra"] = (extra, 0.25, -0.25)
         with patch.object(self.scorer, "execute") as execute:
-            self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 0.8)
+            self.assertAlmostEqual(self.score("SELECT x FROM t", self.row()).total, 0.55)
             execute.assert_not_called()
         extra.assert_called_once()
 

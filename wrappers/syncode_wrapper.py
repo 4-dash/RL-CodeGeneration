@@ -58,10 +58,12 @@ class SyncodeLogitsListWrapper(SyncodeLogitsProcessor):
             # The SQL task scorer handles refusals using the row's permission.
             if not tokens or is_canonical_refusal(self.tokenizer.decode(tokens, skip_special_tokens=True)):
                 continue
+            # Penalize the fraction of invalid SQL tokens. PPO scales the total by syncode_coef.
+            penalty = -1.0 / len(tokens)
             for position in range(len(tokens)):
                 prefix = response[:position].unsqueeze(0)
                 if not self.grammar_engine.is_valid(prefix, response[position:position + 1]):
-                    rewards[row, position] = -1.0
+                    rewards[row, position] = penalty
         return rewards
 
     def __call__(self, input_idss: torch.LongTensor, scoress: torch.FloatTensor):
