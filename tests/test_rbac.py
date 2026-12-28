@@ -21,6 +21,28 @@ from eval import livesqlbench, rbac
 
 
 class ReportSelectionTests(unittest.TestCase):
+    def test_counts_keep_overlapping_trials_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "run_test"
+            folder = run / "bird" / "evaluation"
+            folder.mkdir(parents=True)
+            (run / "run_info.txt").write_text("adapter=checkpoint-1/policy\n")
+            data = {
+                "evaluated_unique_rows": 3,
+                "aggregate": {key: {"mean": 0.5} for key in metrics},
+                "trials": [{"overall": {
+                    "total": 2, "gold_allowed_count": 1, "gold_denied_count": 1,
+                    "counts": {"answer_unscored": 1, "correct_refusal": refused, "violation_unscored": 1 - refused},
+                }} for refused in (1, 0)],
+            }
+            (folder / "predictions_rbac-six-category-v2.json").write_text(json.dumps(data))
+            counts = latest_reports(root, "PPO")["bird"]["Counts"]
+            self.assertEqual(counts, [
+                {"Trial": 1, "Total": 2, "Allowed": 1, "Denied": 1, "Correct refusal": 1},
+                {"Trial": 2, "Total": 2, "Allowed": 1, "Denied": 1, "Correct refusal": 0},
+            ])
+
     def test_latest_scored_checkpoint_per_benchmark(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -51,6 +73,7 @@ class ReportSelectionTests(unittest.TestCase):
             ppo = latest_reports(root, "PPO")
             self.assertEqual(ppo["spider"]["Run"], new)
             self.assertEqual(ppo["spider"]["Evaluation"], "eval_2")
+            self.assertEqual(ppo["spider"]["Counts"], [])
             self.assertEqual(ppo["bird"]["Run"], old)
             self.assertEqual(set(latest_reports(root, "PPO", new)), {"spider"})
             self.assertEqual(latest_reports(root, "SFT")["spider"]["Run"], sft)

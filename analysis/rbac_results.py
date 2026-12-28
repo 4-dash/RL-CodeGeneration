@@ -15,6 +15,23 @@ metrics = {
 }
 
 
+def trial_counts(report):
+    """Keep trials separate because their selected rows can overlap."""
+    for number, trial in enumerate(report.get("trials") or [], start=1):
+        overall = trial.get("overall", {})
+        counts = overall.get("counts")
+        if not counts:
+            continue
+        yield {
+            "Trial": number,
+            "Total": overall.get("total"),
+            "Allowed": overall.get("gold_allowed_count"),
+            "Denied": overall.get("gold_denied_count"),
+            **{key.replace("_", " ").capitalize(): value for key, value in counts.items()
+               if key not in ("answer_unscored", "violation_unscored")},
+        }
+
+
 def read_results(root):
     """Include every attempt, oldest first within each run and dataset."""
     rows = []
@@ -51,7 +68,8 @@ def read_results(root):
                     try:
                         report = json.loads(path.read_text(encoding="utf-8"))
                         scores = {label: report["aggregate"][key]["mean"] for key, label in metrics.items()}
-                        row.update({"Status": "Reported", "Rows evaluated": report["evaluated_unique_rows"], **scores})
+                        row.update({"Status": "Reported", "Rows evaluated": report["evaluated_unique_rows"],
+                                    "Counts": list(trial_counts(report)), **scores})
                     except (OSError, ValueError, KeyError, TypeError) as error:
                         row["Status"] = f"Unreadable report ({error})"
                 rows.append(row)
